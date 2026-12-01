@@ -148,6 +148,9 @@ _ACTIONABLE_ACTIONS = _URGENT_ACTIONS + ('giveback',)
 _DESK_CACHE: Dict[str, Dict] = {}
 _DESK_CACHE_TTL_LIVE = 8   # 秒：交易时段合并两个账号多标签页的连续请求（轮询同量级）
 _DESK_CACHE_TTL_IDLE = 60  # 秒：休市/盘后/盘前数据不会变，缓存 1 分钟（2026-10-17）
+# 2026-12-01：盘后缓存过期后首个请求实测冷构建 10.43s（热缓存 0.007s）。
+# 过期缓存先秒回旧值、后台单飞刷新：请求不再等 10s，刷新失败就保留旧值。
+_REFRESH_TASKS: Dict[str, 'asyncio.Task'] = {}
 
 
 def _norm(sym: str) -> str:
@@ -523,8 +526,12 @@ def _build_headline(phase: str, diag: Dict, actions: List[Dict], buy_now: List[D
     return {'level': 'muted', 'text': '当前无待办', 'sub': ''}
 
 
-async def build_action_desk(user_id: int = 1, phase_override: str = '') -> Dict:
-    """组装行动台数据。user_id 决定看到谁的持仓/自选（2026-10-13 多用户）。"""
+async def build_action_desk(user_id: int = 1, phase_override: str = '',
+                            _force_rebuild: bool = False) -> Dict:
+    """组装行动台数据。user_id 决定看到谁的持仓/自选（2026-10-13 多用户）。
+
+    `_force_rebuild` 只给后台 stale 刷新用：跳过缓存读取，算完仍写回同一 key。
+    """
     info = get_session_phase()
     phase = info['phase']
     if phase_override and phase_override in PHASE_LABELS:
@@ -536,7 +543,16 @@ async def build_action_desk(user_id: int = 1, phase_override: str = '') -> Dict:
     # 期间重复打开/多标签页全部命中（2026-10-17，配合情绪非交易时段短路）。
     ttl = _DESK_CACHE_TTL_LIVE if phase in _LIVE_PHASES else _DESK_CACHE_TTL_IDLE
     hit = _DESK_CACHE.get(cache_key)
-    if hit and (now_ts - hit['ts']) < ttl:
+    if not _force_rebuild and hit:
+        if (now_ts - hit['ts']) < ttl:
+            return hit['data']
+        # 过期缓存先秒回，后台单飞刷新；刷新期间后续请求继续拿旧值，不叠加冷构建。
+        if not hit.get('refreshing'):
+            hit['refreshing'] = True
+            task = _REFRESH_TASKS.get(cache_key)
+            if task is None or task.done():
+                _REFRESH_TASKS[cache_key] = asyncio.ensure_future(
+                    _refresh_stale(cache_key, user_id, phase))
         return hit['data']
 
     # 1) 纯本地/文件读取（无网络）
@@ -751,8 +767,24 @@ async def build_action_desk(user_id: int = 1, phase_override: str = '') -> Dict:
             'reviewToday': focus.get('date') == _today_str(),
         },
     }
-    _DESK_CACHE[cache_key] = {'ts': now_ts, 'data': data}
+    _DESK_CACHE[cache_key] = {'ts': now_ts, 'data': data, 'refreshing': False}
     return data
+
+
+async def _refresh_stale(cache_key: str, user_id: int, phase: str) -> None:
+    """后台单飞刷新过期缓存：失败就保留旧值，只清刷新标记供下一轮重试。"""
+    try:
+        await build_action_desk(user_id=user_id, phase_override=phase,
+                                _force_rebuild=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print(f'[行动台] 后台刷新失败（保留旧值）: {type(e).__name__}: {e}')
+    finally:
+        item = _DESK_CACHE.get(cache_key)
+        if item is not None:
+            item['refreshing'] = False
+        _REFRESH_TASKS.pop(cache_key, None)
 
 
 def _load_watch_symbols(user_id: int = 1) -> List[Dict]:
