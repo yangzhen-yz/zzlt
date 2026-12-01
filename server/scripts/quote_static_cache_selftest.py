@@ -193,7 +193,7 @@ def main() -> int:
             args = {a.arg for a in fn.args.args}
             check('force 参数已加到路由', 'force' in args, str(args))
             check('response 参数已加到路由（用于排障响应头）', 'response' in args)
-        check('路由读静态缓存', '_qsc.get(sym, force=force)' in stock_py)
+        check('路由读静态缓存（含 stale 秒回）', '_qsc.get_with_stale(sym, force=force)' in stock_py)
         check('路由写静态缓存（降级也写）', '_qsc.put(sym, resp, degrade=bool(_timed_out))' in stock_py)
         check('命中响应头可排障', "X-Quote-Cache" in stock_py)
         check('静态窗口才写缓存', '_static = _qsc.is_static_window()' in stock_py

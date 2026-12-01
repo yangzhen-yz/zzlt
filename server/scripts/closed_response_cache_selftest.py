@@ -433,7 +433,7 @@ async def main() -> int:
         check('排障端点不在缓存白名单内',
               '/api/system/' in C.DENY_PREFIXES)
         stock_py = (ROOT / 'server/app/api/routers/stock.py').read_text(encoding='utf-8')
-        check('单票 /full 仍走专用缓存', '_qsc.get(sym, force=force)' in stock_py)
+        check('单票 /full 仍走专用缓存', '_qsc.get_with_stale(sym, force=force)' in stock_py)
         check('单票专用缓存仍在写', '_qsc.put(sym, resp, degrade=bool(_timed_out))' in stock_py)
         drv = (ROOT / 'scripts/daily_reviews_cache_selftest.py').read_text(encoding='utf-8')
         check('收评分页自测显式绕过全站缓存（否则 mock 被磁盘快照顶掉）',

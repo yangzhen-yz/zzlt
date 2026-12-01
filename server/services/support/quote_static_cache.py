@@ -37,7 +37,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 # 窗口判定与 TTL 口径的唯一来源；re-export 让既有调用方/自测继续按 Q.* 使用。
 from services.support.closed_window import (  # noqa: F401
@@ -48,6 +48,9 @@ from services.support.closed_window import (  # noqa: F401
 )
 
 MAX_ENTRIES = 200                # 单票整包的内存/落盘容量上限
+# 2026-12-01：过期缓存先秒回的宽限期。降级缓存 5 分钟到期后实测重算 7.5s，
+# 这段宽限内旧值仍可用（盘后价格/日频增强项不变），后台刷新完自然替换。
+STALE_GRACE_SEC = 1800
 
 _SERVER_DIR = Path(__file__).resolve().parents[2]
 _SNAPSHOT = _SERVER_DIR / 'data' / 'quote_static_snapshot.json'
@@ -100,6 +103,31 @@ def get(symbol: str, *, force: bool = False,
             _ENTRIES.pop(symbol, None)
             return None
         return entry['payload']
+
+
+def get_with_stale(symbol: str, *, force: bool = False,
+                   now: Optional[datetime] = None,
+                   grace_sec: float = STALE_GRACE_SEC) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """盘后 stale-while-revalidate 读路径（2026-12-01）。
+
+    返回 ``(payload, is_stale)``：未过期→原值/False；过期但在 grace 内→
+    旧值/True（调用方立即回包并后台刷新）；超 grace 或 force→None/False。
+    旧 ``get()`` 保持严格语义不变，供其它调用方与守卫使用。
+    """
+    if force or not enabled() or not is_static_window(now):
+        return None, False
+    with _LOCK:
+        _ensure_loaded()
+        entry = _ENTRIES.get(symbol)
+        if not entry:
+            return None, False
+        ts = time.time()
+        if ts < entry['valid_until']:
+            return entry['payload'], False
+        if ts - entry['valid_until'] <= grace_sec:
+            return entry['payload'], True
+        _ENTRIES.pop(symbol, None)
+        return None, False
 
 
 def put(symbol: str, payload: Dict[str, Any], *, degrade: bool = False,

@@ -1,10 +1,38 @@
 """Domain router: stock."""
 
+import asyncio
+from typing import Dict
+
+import requests
 from fastapi import APIRouter
 from fastapi.responses import Response
 from ..routes_state import *
 
 router = APIRouter()
+
+# 2026-12-01：单票静态缓存过期后先秒回旧值，后台单飞自调 force=1 重算。
+_QUOTE_REFRESH_TASKS: Dict[str, asyncio.Task] = {}
+
+
+def _schedule_quote_refresh(sym: str) -> None:
+    """盘后 stale 命中时触发一次后台重算；force=1 不走缓存，不会递归。"""
+    task = _QUOTE_REFRESH_TASKS.get(sym)
+    if task is not None and not task.done():
+        return
+
+    def _do_refresh():
+        requests.get(f'http://127.0.0.1:3003/api/stock/{sym}/full?force=1',
+                     timeout=(3, 40))
+
+    async def _runner():
+        try:
+            await asyncio.to_thread(_do_refresh)
+        except Exception as e:
+            print(f'[行情静态缓存] 后台刷新失败（保留旧值）: {type(e).__name__}: {e}')
+        finally:
+            _QUOTE_REFRESH_TASKS.pop(sym, None)
+
+    _QUOTE_REFRESH_TASKS[sym] = asyncio.ensure_future(_runner())
 
 @router.get("/api/stock/{symbol}", tags=["股票行情"])
 async def get_stock(symbol: str):
@@ -123,10 +151,12 @@ async def get_stock_full(symbol: str, force: bool = False, response: Response = 
         raise HTTPException(status_code=400, detail="无效的股票代码格式，示例: sh603985, sz000001")
     sym = symbol.lower()
     from services.support import quote_static_cache as _qsc
-    _static_hit = _qsc.get(sym, force=force)
+    _static_hit, _stale_hit = _qsc.get_with_stale(sym, force=force)
     if _static_hit is not None:
         if response is not None:
-            response.headers['X-Quote-Cache'] = 'static-hit'
+            response.headers['X-Quote-Cache'] = 'stale-hit' if _stale_hit else 'static-hit'
+        if _stale_hit:
+            _schedule_quote_refresh(sym)
         return _static_hit
     _static = _qsc.is_static_window()
     _timed_out: list = []
