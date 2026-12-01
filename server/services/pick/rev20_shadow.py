@@ -110,10 +110,18 @@ async def rev20_shrink_labs(all_results: List[Dict]) -> Dict[str, Dict]:
     raw = await asyncio.to_thread(_raw_map, syms)
     if not raw:
         return {}
+    # 2026-11-24 修 key 不匹配：_raw_map 的输出 key 是库内纯6位（如 000001），
+    # 但调用方 _labs 与 strategy_snapshot 的行 key 是带前缀小写（如 sz000001）。
+    # 原实现直接 out[sym]（纯6位）→ 快照用 labels.get('sz000001') 取 → 永远取不到，
+    # 影子自 11-03 起名义开启、实际 rev20/vol_shrink/rev20_shadow 三列全空（rps 影子同机制却有 4222 行）。
+    # 这里建"纯6位→输入symbol"反查，输出统一回到输入 key，与 rps 影子口径一致。
+    by_code = {}
+    for s in syms:
+        by_code.setdefault(s[-6:], s)
     rev_vals = [r['rev20'] for r in raw.values()]
     shr_vals = [r['volShrink'] for r in raw.values()]
     out: Dict[str, Dict] = {}
-    for sym, r in raw.items():
+    for code, r in raw.items():
         rev_pct = _pct(r['rev20'], rev_vals)
         shr_pct = _pct(r['volShrink'], shr_vals)
         tag = {'rev20': round(r['rev20'], 4),
@@ -122,6 +130,7 @@ async def rev20_shrink_labs(all_results: List[Dict]) -> Dict[str, Dict]:
                'shrinkPct': round(shr_pct, 3),
                'denom': len(rev_vals),
                'pass': bool(rev_pct >= 0.7 and shr_pct >= 0.6)}
-        out[sym] = {'rev20': tag['rev20'], 'vol_shrink': tag['volShrink'],
+        key = by_code.get(code, code)
+        out[key] = {'rev20': tag['rev20'], 'vol_shrink': tag['volShrink'],
                     'rev20_shadow': tag}
     return out

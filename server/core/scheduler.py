@@ -1082,6 +1082,28 @@ def run_scheduler(register_only: bool = False):
         except Exception as e:
             print(f'[定时任务 {datetime.now():%H:%M:%S}] 指数日线同步失败: {e}')
 
+    def job_market_regime_shadow():
+        """大盘择时影子臂（2026-11-26）：15:17 在指数日线落库后跑。
+
+        每天基于沪深300 MA20/MA60 算"满仓/半仓/空仓"信号落 market_regime_shadow，
+        并回填上一条信号的 T+1 实际收益。**只记录**：不改推荐/评分/推送/实盘。
+        holdout 11-27 结束后从 11-28 起算干净样本，攒够 20 交易日再裁决。
+        """
+        if not _today_is_trading():
+            return
+        try:
+            from services.pick import market_regime_shadow as _mrs
+            r = _mrs.run_daily()
+            if r.get('skipped'):
+                return
+            if r.get('ok'):
+                print(f'[择时影子] {r["date"]} {r["state"]} 建议仓位 {r["suggested_pos"]} '
+                      f'／回填次日收益 {r.get("backfilled", 0)} 条')
+            else:
+                print(f'[择时影子] 未落库: {r.get("reason") or r.get("error")}')
+        except Exception as e:
+            print(f'[定时任务 {datetime.now():%H:%M:%S}] 择时影子失败: {e}')
+
     def job_shadow_eval_daily():
         """影子对照日常监控（2026-10-18，实施计划"工具：影子对照脚本"）：
         把"影子挡掉的票 T+1 是不是真的更差"每天存一个点，第1批 P0-2 的上线判据。
@@ -1820,6 +1842,9 @@ def run_scheduler(register_only: bool = False):
     # 大盘指数日线（2026-11-03，#12 前置）：15:15 收盘后同步（收评 15:10 后、回测 15:20 前，仅交易日）。
     # 一次可取 700 根，首日即回填全历史；只写本地新表，不改现有读取路径。
     schedule.every().day.at(INDEX_DAILY_SYNC_TIME).do(job_index_daily)
+    # 大盘择时影子臂（2026-11-26）：指数日线 15:15 落库后，15:17 算当日信号并回填 T+1 收益。
+    # 纯记录、不改实盘；开关 market_regime_shadow_enabled 可热关。
+    schedule.every().day.at("15:17").do(job_market_regime_shadow)
 
     # 企业微信选股推送：开盘前 9:25 推送今日关注池预览（仅交易日）
     schedule.every().day.at(WECOM_PUSH_PREVIEW_TIME).do(job_push_daily_preview)
