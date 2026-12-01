@@ -162,6 +162,40 @@ _SCOPE_TTL = 600.0      # 选股范围一天只会因"新股上市/市值刷新"
 _SELECTABLE_CACHE = {'ts': 0.0, 'value': []}
 _SELECTABLE_TTL = 600.0  # 选票范围同节奏（2026-10-17：/api/settings 每次要算 5s，加结果缓存）
 
+# 2026-11-30 流动性降级可观测性 + stale 回退。
+# 原行为：流动性层抛异常 → 按"不含流动性"放行（2462 只全进），冷门票因此漏进推荐。
+# 新行为：优先回退到上一次成功的 selectable 缓存（stale 但已过流动性），只有从没有过
+# 成功缓存时才退回旧行为；并在"正常→降级"翻转那一刻打告警（限频通道每日上限 2 次，
+# 只在翻转推一次，不会挤掉 db/备份等真故障告警）。恢复时清标记，供下次再告警。
+_LIQ_DEGRADE = {'active': False, 'since': 0.0, 'reason': '', 'fallback': ''}
+
+
+def _mark_liq_degrade(reason: str, fallback: str) -> None:
+    import time as _time
+    first = not _LIQ_DEGRADE['active']
+    _LIQ_DEGRADE.update(active=True, since=_time.time(), reason=reason, fallback=fallback)
+    print(f'[股票范围] 流动性层降级({fallback}): {type(reason).__name__ if isinstance(reason, Exception) else reason}')
+    if first:
+        try:
+            from services.ops.alert_throttle import push_non_stock_alert
+            push_non_stock_alert(
+                f'选股流动性过滤降级：{fallback}。原因：{reason}。'
+                f'期间选票范围可能含低流动性票，请查 /api/health 与日志。',
+                source='liquidity_degrade')
+        except Exception as _e:
+            print(f'[股票范围] 降级告警推送失败(忽略): {_e}')
+
+
+def _clear_liq_degrade() -> None:
+    if _LIQ_DEGRADE['active']:
+        print('[股票范围] 流动性层恢复正常，清除降级标记')
+    _LIQ_DEGRADE.update(active=False, since=0.0, reason='', fallback='')
+
+
+def liq_degrade_status() -> dict:
+    """给页面/自测读当前降级状态（影子式可观测，不参与选股）。"""
+    return dict(_LIQ_DEGRADE)
+
 
 def eligible_symbols(symbols: Optional[Iterable[str]] = None) -> list:
     """**选股范围的唯一口径**：主板 + 非ST/退 + 总市值≥下限（裸 6 位码，已排序）。
@@ -254,8 +288,17 @@ def selectable_symbols() -> list:
         result = liquidity.filter_codes(_scope)
         _mark_step('流动性', _time.time() - _t)
     except Exception as e:
-        print(f'[股票范围] 流动性这层没接上(按不含流动性处理): {e}')
-        result = eligible_symbols()
+        # 2026-11-30：优先回退到上次成功算出的 selectable（已过流动性），而不是
+        # 直接放行全市场。stale 缓存可能旧了几分钟，但至少不把冷门票放进来。
+        stale = _SELECTABLE_CACHE.get('value') or []
+        if stale:
+            _mark_liq_degrade(e, 'stale缓存')
+            result = list(stale)
+        else:
+            _mark_liq_degrade(e, '不含流动性(无缓存)')
+            result = eligible_symbols()
+    else:
+        _clear_liq_degrade()
     _total = _time.time() - _t_all
     _mark_step('本次合计', _total)
     _log_step_times(_total)
@@ -358,8 +401,13 @@ def selectable_prefixed(symbols: Iterable[str]) -> list:
         from services.data import liquidity
         return liquidity.filter_prefixed(kept)
     except Exception as e:
-        print(f'[股票范围] 流动性这层没接上(按不含流动性处理): {e}')
+        # 2026-11-30：整层放行风险可见（冷门票可能漏进推荐）。逐票入参每次不同、
+        # 没有可靠 stale 可比，故保留"放行"语义不打断推荐，但打降级标记+告警，
+        # 让运营能立刻发现"这一轮选票没过流动性"并在页面看到状态。
+        _mark_liq_degrade(e, '逐票放行(selectable_prefixed)')
         return kept
+    else:
+        _clear_liq_degrade()
 
 
 def describe_selectable() -> str:

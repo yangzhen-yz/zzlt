@@ -1313,7 +1313,15 @@ async def auto_generate_recommendations_task(source: str = 'manual'):
             _scope_n = universe.selectable_count()
             print(f'[智能推荐] 股票范围 {_scope_desc}：{_before} → {len(codes_list)} 只')
         except Exception as e:
-            print(f'[智能推荐] 股票范围过滤失败（不阻塞，按原池继续）: {type(e).__name__}: {e}')
+            # 2026-11-30：这层是 universe 整体异常（连内部标记都没走到），比内部降级更严重。
+            # 不阻塞推荐（保可用），但要留明确日志；universe 状态供页面/自测读。
+            print(f'[智能推荐] 股票范围过滤失败（不阻塞，按原池继续，本轮含低流动性票风险）: '
+                  f'{type(e).__name__}: {e}')
+            try:
+                from services.data import universe as _u
+                _u._mark_liq_degrade(e, '推荐入口兜底(原池)')
+            except Exception:
+                pass
 
         if not codes_list:
             print('[智能推荐] 股票池为空，跳过本次推荐')

@@ -328,6 +328,8 @@ def save_hot_search_ranking(data: Dict) -> bool:
                            ('total', str(data.get('total', 0))),
                            ('filteredCount', str(data.get('filteredCount', 0))),
                            ('source', str(data.get('source', '') or '')),
+                           # 2026-11-30：东财/同花顺双源各自命中数，落 meta 可回放
+                           ('hotSourceCounts', json.dumps(data.get('hotSourceCounts') or {})),
                            # 2026-11-19：clist 跳过可观测，落 meta 才能在接口回放里看到
                            ('clistSkipped', '1' if data.get('clistSkipped') else '0'),
                            ('clistCounts', json.dumps(

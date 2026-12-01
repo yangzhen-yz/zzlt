@@ -3,7 +3,7 @@ import json, re, asyncio, requests, time
 from typing import List, Optional, Dict, Tuple
 from datetime import datetime, date, timedelta
 from app.config import (TENCENT_QUOTE_API, TENCENT_KLINE_API, SINA_QUOTE_API, EASTMONEY_HOT_LIST_API, EASTMONEY_ANN_API, HTTP_TIMEOUT, HTTP_CONNECT_TIMEOUT, DELISTING_KEYWORDS, FORBIDDEN_KEYWORDS, SECTOR_NAME_EXCLUDE_ENABLED, KLINE_START_DATE, KLINE_DATA_LIMIT, CHANGE_RANK_TOP_N, TURNOVER_RANK_TOP_N, TREND_ANNOUNCEMENT_CACHE_TTL, TREND_ANNOUNCEMENT_LOOKBACK_DAYS, ANN_UNKNOWN_RETRY_SEC,
-                       NEG_ANN_CALIBRATED, REALTIME_CACHE_RECLAIM_SEC, REALTIME_CACHE_MAX_KEYS)
+                       NEG_ANN_CALIBRATED, REALTIME_CACHE_RECLAIM_SEC, REALTIME_CACHE_MAX_KEYS, HOT_THS_PARALLEL_ENABLED)
 from services.data import source_health
 from db.database import load_stock_basic_info, save_stock_basic_info, load_hot_search_ranking, load_stock_concept_tags
 
@@ -13,8 +13,36 @@ _announcement_cache: Dict[str, Tuple[float, Dict]] = {}  # symbol -> (ts, result
 _analysis_cache: Dict[str, Tuple[float, Dict]] = {}  # symbol -> (ts, result), TTL=3s for 2s polling
 # 2026-07-08 优化：行情 API 10 秒缓存（symbol -> (ts, raw_data)），避免重复 RTT
 _realtime_cache: Dict[str, Tuple[float, str]] = {}
-# 2026-10-23：同花顺热榜备源 120 秒缓存（东财人气榜为空时才用）
+# 2026-10-23：同花顺热榜备源 120 秒缓存（2026-11-30 起两源并行，不再只在东财为空时用）
 _ths_hot_cache: Dict[str, Tuple[float, list]] = {}
+
+
+def merge_hot_sources(em: list, ths: list) -> list:
+    """合并东财人气榜与同花顺热榜（2026-11-30 双源并行）。
+
+    规则：东财保序在前、同花顺独有追加在后；同一只票两源都有时只留一条（东财名次），
+    但同花顺带名称、东财不带，所以东财名称为空时用同花顺名称补齐（否则 ST/退市过滤会失效）。
+    纯函数，供长期守卫自测直接验证合并语义。
+    """
+    out = []
+    seen = set()
+    for code, market, rk, name in (em or []):
+        key = (str(market), str(code))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((code, market, rk, name))
+    for code, market, rk, name in (ths or []):
+        key = (str(market), str(code))
+        if key in seen:
+            for i, (c, m, r, n) in enumerate(out):
+                if (str(m), str(c)) == key and not n and name:
+                    out[i] = (c, m, r, name)
+                    break
+            continue
+        seen.add(key)
+        out.append((code, market, rk, name))
+    return out
 
 # 利空公告关键词（出现任一即判定为"重大利空 / 减持 / 立案"）
 # ⚠️ 这张表在 2026-11-07 之前其实是**死表**：公告接口要裸 6 位码，老代码传的是带前缀的
@@ -840,14 +868,30 @@ async def fetch_eastmoney_hot_list():
         try:
             print('[热搜榜] 正在获取东方财富人气榜 + 涨幅榜 + 成交额榜...')
 
-            # 1. 人气榜（东财真实人气榜，最多 100 只全市场）
-            popularity_data = _fetch_popularity_rank()
-            source['popularity'] = 'eastmoney' if popularity_data else ''
-            if not popularity_data:
-                # 2026-10-23：东财被封/人气榜冷却时改用同花顺热榜（免登录、前 100 只）
-                popularity_data = _fetch_ths_hot_rank()
-                if popularity_data:
-                    source['popularity'] = 'ths'
+            # 1. 人气榜（2026-11-30：东财 + 同花顺双源并行）
+            # 旧行为：东财优先、为空才用同花顺。实测两源主板覆盖只重叠 41/57，
+            # 同花顺独有 11 只（+24%），所以改成两源都拉、合并去重扩大覆盖。
+            # 两源独立失败互不影响；HOT_THS_PARALLEL_ENABLED=False 回退旧行为。
+            em_pop = _fetch_popularity_rank()
+            ths_pop = []
+            if HOT_THS_PARALLEL_ENABLED:
+                ths_pop = _fetch_ths_hot_rank()
+                popularity_data = merge_hot_sources(em_pop, ths_pop)
+                # source 保持单值语义（页面/守卫/审计都读它）：
+                #   仅东财=eastmoney、仅同花顺=ths、两源都有=eastmoney+ths。
+                source['popularity'] = ('eastmoney+ths' if em_pop and ths_pop
+                                        else 'eastmoney' if em_pop
+                                        else 'ths' if ths_pop else '')
+            else:
+                popularity_data = em_pop
+                source['popularity'] = 'eastmoney' if em_pop else ''
+                if not popularity_data:
+                    popularity_data = _fetch_ths_hot_rank()
+                    if popularity_data:
+                        source['popularity'] = 'ths'
+            # 两源各自命中数写入 meta，便于排查"合并后为什么只有/有这么多只"
+            source['counts'] = {'em': len(em_pop), 'ths': len(ths_pop),
+                                'merged': len(popularity_data)}
             # 人气榜返回的是全市场前100（含创业板/科创板），需要筛选沪深主板；
             # 用列表保序（rank 来自榜单顺序），集合只用于去重。
             popularity_syms = []
@@ -995,6 +1039,8 @@ async def fetch_eastmoney_hot_list():
             'total': len(result),
             'filteredCount': len(result),
             'source': source['popularity'],
+            # 2026-11-30：东财/同花顺双源各自命中数，排查"合并后多少只"用
+            'hotSourceCounts': source.get('counts', {}),
             # 2026-11-19：clist 被闸门跳过时榜单会缩水（实测 459→50），必须能看出来
             'clistSkipped': clist_meta['skipped'],
             'clistCounts': {'change': clist_meta['changeRaw'],
