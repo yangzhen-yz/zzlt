@@ -703,12 +703,24 @@ async def _get_next_day_change_from_kline(symbol: str, pred_date: str) -> Option
         # 的逻辑不变——所以本地最新 bar 是今天时，预测日为今天仍返回 None，
         # 不会拿当日 unfinished bar 冒充次日。外部失败也不再拖垮本地可读的票。
         kline = None
-        try:
-            from services.data.kline_history import get_engine
-            kline = get_engine().get_kline_tencent_format(symbol.lower(), 640)
-        except Exception as _le:
-            print(f'  [补验] 本地日K不可用，回退外部 {symbol}: '
-                  f'{type(_le).__name__}: {_le}')
+        if str(symbol).lower() == 'sh000001':
+            # 2026-12-01：大盘历史序列改读 index_daily（本地缺预测日则回退外部）。
+            # 实时现价类调用方不在这里，不会被切成滞后一天的判据。
+            try:
+                from services.data import index_daily as _idx
+                kline = _idx.get_kline_tencent_format('sh000001', 700,
+                                                      as_of=pred_date)
+            except Exception as _le:
+                print(f'  [补验] 本地指数日K不可用，回退外部 {symbol}: '
+                      f'{type(_le).__name__}: {_le}')
+                kline = None
+        else:
+            try:
+                from services.data.kline_history import get_engine
+                kline = get_engine().get_kline_tencent_format(symbol.lower(), 640)
+            except Exception as _le:
+                print(f'  [补验] 本地日K不可用，回退外部 {symbol}: '
+                      f'{type(_le).__name__}: {_le}')
         if not kline or len(kline) < 2:
             kline = await get_kline_data(symbol.lower())
         if not kline or len(kline) < 2:

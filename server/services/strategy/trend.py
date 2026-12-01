@@ -1921,7 +1921,22 @@ async def scan_trend_scan_results(force: bool = False):
         # 传入 is_up_trend 后，D1乖离/D3放量滞涨/D4回撤等阈值会按状态动态调整
         market_regime = 'range'
         try:
-            idx_kline = await get_kline_data('sh000001')
+            # 2026-12-01：历史序列（判 MA20）改读本地 index_daily；实时涨跌幅仍
+            # 走 fetch_stock_data（本地表最多到昨天，切了会把当日判据滞后一天）。
+            # 本地缺当日 bar 时 get_kline_tencent_format 返回空，自动回退外部。
+            idx_kline = None
+            try:
+                from datetime import date as _date
+                from services.data import index_daily as _idx
+                from services.data.trading_calendar import is_trading_day
+                _today = _date.today().isoformat()
+                _as_of = _today if is_trading_day(_today) else None
+                idx_kline = _idx.get_kline_tencent_format('sh000001', 700, as_of=_as_of)
+            except Exception as _le:
+                print(f'[趋势扫描] 本地指数日K不可用，回退外部: '
+                      f'{type(_le).__name__}: {_le}')
+            if not idx_kline:
+                idx_kline = await get_kline_data('sh000001')
             market_regime = _classify_market_regime(market_change, idx_kline)
         except Exception as e:
             print(f'[趋势扫描] 大盘状态分类失败（降级为range）: {e}')

@@ -123,6 +123,33 @@ def sync_all(bars: Optional[int] = None) -> Dict:
     return out
 
 
+def get_kline_tencent_format(symbol: str, bars: int = 700,
+                             as_of: Optional[str] = None) -> List[List]:
+    """读本地指数日线，返回与 `get_kline_data` 同构的行 `[date,开,收,高,低,量]`。
+
+    升序、最多 `bars` 根；`as_of` 是调用方要求的覆盖日期（交易日当天或预测日）。
+    本地最新日期 < as_of 时返回空列表，让调用方回退外部现拉——**本地缺当日 bar
+    不许冒充完整历史**，这正是 11-07 没敢直接切的原因。
+    """
+    try:
+        from db.database import get_db_conn
+        conn = get_db_conn()
+        rows = conn.execute(
+            'SELECT date, open, close, high, low, volume FROM index_daily '
+            'WHERE symbol=? AND close IS NOT NULL ORDER BY date DESC LIMIT ?',
+            (symbol, int(bars))).fetchall()
+        conn.close()
+        if not rows:
+            return []
+        out = [[str(r[0]), r[1], r[2], r[3], r[4], r[5]] for r in reversed(rows)]
+        if as_of and out[-1][0] < str(as_of)[:10]:
+            return []
+        return out
+    except Exception as e:
+        print(f'[指数日线] 本地读取失败 {symbol}: {type(e).__name__}: {e}')
+        return []
+
+
 def stats() -> Dict:
     """本地已有哪些指数、各多少天、覆盖到哪一天。"""
     try:
