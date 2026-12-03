@@ -49,12 +49,16 @@ from app.config import AUCTION_SNAPSHOT_ENABLED, AUCTION_SNAPSHOT_TIME, AUCTION_
 from app.config import (AUCTION_DIP_SHADOW_ENABLED, AUCTION_DIP_MORNING_TIME,
                         AUCTION_DIP_RETRY_TIME, AUCTION_DIP_EVENING_TIME)
 from app.config import PUSH_GATE_SHADOW_ENABLED, PUSH_GATE_SHADOW_EVENING_TIME
+# 龙头影子臂·前向成交回填（2026-12-03 接调度；此前脚本写好了却没人定期跑）
+from app.config import DRAGON_SHADOW_BACKFILL_ENABLED, DRAGON_SHADOW_BACKFILL_TIME
 from app.config import MINUTE5_FORWARD_ENABLED, MINUTE5_FORWARD_TIME
 # 盘中龙头通道（2026-11-01）：默认关，影子期只落库不推送
 from app.config import (INTRADAY_DRAGON_ENABLED, INTRADAY_DRAGON_START,
                         INTRADAY_DRAGON_END, INTRADAY_DRAGON_INTERVAL_SEC,
                         INTRADAY_DRAGON_RATE_GOVERNOR_ON,
                         INTRADAY_DRAGON_SHADOW)
+# 龙虎榜席位明细信息卡（2026-12-03，纯展示，不进评分/推荐/推送）
+from app.config import DRAGON_SEAT_ENABLED, DRAGON_SEAT_TIMES
 
 
 # 盘后数据自检的告警去重：同一天+同一"库内最新日期"只轰一次，否则每轮重跑都发一条
@@ -1216,6 +1220,55 @@ def run_scheduler(register_only: bool = False):
         except Exception as e:
             print(f'[定时任务 {datetime.now():%H:%M:%S}] 推送闸门影子回填轮失败: {e}')
 
+    def job_dragon_shadow_backfill():
+        """龙头影子臂·前向成交回填（2026-12-03 接调度）。
+
+        为什么要有这个 job：`scripts/dragon_shadow_forward_backfill.py` 11-28 就写好了
+        （幂等、只补 `fill_price IS NULL` 的九列、默认 dry-run），但**从来没接进调度**——
+        只在那天手工 `--write` 跑过一次，之后新增的 candidate 快照全停在 NULL：
+        12-03 实测 11-27/11-30/12-01 共 17 只票"给了入场区却零回填"，影子永远攒不够样本。
+        （`_reap` 那类"重启杀掉重活"不是这里的原因：这个脚本根本没被派发过。）
+
+        时刻 20:50：回填要读 **T+1 开盘价**，日K最后一批同步是 20:15
+        （`KLINE_HISTORY_SYNC_TIMES`），且排在竞价低吸 20:40、推送闸门 20:45 之后，
+        各写各的表不抢写锁。**不按交易日守卫**——漏跑一天就让它在周末自己补回来，
+        脚本本身幂等，重复跑不会翻倍。
+
+        失败**只写日志、不推企微**：这是只记录类影子，而运维告警每天只有 2 次额度
+        （`alert_throttle.HARD_DAILY_LIMIT`），被它占掉会挤掉锁库/探活这类真故障。
+        """
+        import subprocess, sys
+        server_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = os.path.join(server_dir, 'scripts', 'dragon_shadow_forward_backfill.py')
+        if not os.path.exists(script):
+            print(f'[定时任务 {datetime.now():%H:%M:%S}] [警告] 龙头影子回填脚本缺失: {script}')
+            return
+        log = os.path.join(server_dir, 'analysis_out', 'dragon_shadow_backfill.log')
+        try:
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            flags = 0
+            if os.name == 'nt':
+                flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+            with open(log, 'a', encoding='utf-8') as fh:
+                fh.write(f'\n===== {datetime.now():%Y-%m-%d %H:%M:%S} 回填轮 =====\n')
+                fh.flush()
+                p = subprocess.Popen([sys.executable, '-u', script, '--write'],
+                                     cwd=server_dir, stdout=fh, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, creationflags=flags)
+
+            def _on_exit(rc, _p=p):
+                if rc == 0:
+                    return
+                print(f'[定时任务 {datetime.now():%H:%M:%S}] 龙头影子回填子进程退出码={rc}'
+                      f'（只记日志不推企微，详见 analysis_out/dragon_shadow_backfill.log）')
+
+            threading.Thread(target=lambda: (_p.wait(), _on_exit(_p.returncode)),
+                             daemon=True, name='dragon-shadow-backfill-exit-watch').start()
+            print(f'[定时任务 {datetime.now():%H:%M:%S}] 龙头影子回填已拉起'
+                  f'（pid {p.pid}，日志 analysis_out/dragon_shadow_backfill.log）')
+        except Exception as e:
+            print(f'[定时任务 {datetime.now():%H:%M:%S}] [警告] 龙头影子回填拉起失败: {e}')
+
     def job_minute5_forward():
         """收盘后采集活跃票 5 分钟线（默认关）。"""
         if not _today_is_trading():
@@ -1372,6 +1425,23 @@ def run_scheduler(register_only: bool = False):
     def job_update_smart_money():
         # 龙虎榜+北向：只有"最近已收盘交易日"有数据，非交易日也可以拉取（刷新到上一交易日）
         asyncio.run(refresh_smart_money_task())
+
+    def job_refresh_dragon_seat():
+        """席位明细落库（纯复盘展示）。
+
+        第一档（17:30）只补没有数据的日子，晚间那档（21:10）force 重抓一次——
+        龙虎榜 17:00 后陆续入库，早一轮可能拿到不完整的席位表。空结果一律不覆盖已落库数据。
+        """
+        if not DRAGON_SEAT_ENABLED:
+            return
+        from services.data.dragon_seat import refresh_day
+        force = datetime.now().strftime('%H:%M') == DRAGON_SEAT_TIMES[-1]
+        out = refresh_day(force=force)
+        if out.get('saved'):
+            print(f'[席位明细] {out["date"]} 落库 {out["saved"]} 行'
+                  f'（两侧重复去重 {out.get("deduped", 0)} 行）')
+        elif out.get('status') not in ('already', 'disabled'):
+            print(f'[席位明细] 未更新：{out.get("status")}')
 
     def job_push_daily_preview():
         # 开盘前推送"今日关注池"预览（仅交易日）
@@ -1768,6 +1838,12 @@ def run_scheduler(register_only: bool = False):
     # （日K五批之后、竞价低吸臂 20:40 之后）；只写旁路表，不拦推送/不改评分/门槛/文案
     schedule.every().day.at(PUSH_GATE_SHADOW_EVENING_TIME).do(_warp_trading_only(job_push_gate_shadow_evening))
 
+    # 龙头影子臂·前向成交回填（2026-12-03 接调度）：20:50 补"触发后下一根分钟 bar 成交
+    # + T+1 开盘卖"九列。**不包 _warp_trading_only**——漏跑的日子要让它在周末自己补回来，
+    # 脚本幂等、重复跑不翻倍。只写 dragon_shadow 旁路列，不改线上动作。
+    if DRAGON_SHADOW_BACKFILL_ENABLED:
+        schedule.every().day.at(DRAGON_SHADOW_BACKFILL_TIME).do(job_dragon_shadow_backfill)
+
     # 收盘后 5 分钟线前向采集（2026-10-22，默认关）：只采当天推荐/持仓/海选池活跃票，
     # 15:05 跑完不耽误 15:10 收评；替代已被 baostock 判黑卡住的逐只分钟线
     schedule.every().day.at(MINUTE5_FORWARD_TIME).do(_warp_trading_only(job_minute5_forward))
@@ -1799,6 +1875,12 @@ def run_scheduler(register_only: bool = False):
 
     # 交易日后定时拉取最新龙虎榜+北向资金数据，前端无需手动刷新
     schedule.every().day.at(SMART_MONEY_UPDATE_TIME).do(job_update_smart_money)
+
+    # 龙虎榜席位明细（2026-12-03）：晚间两档，第二档 force 补齐全日席位。
+    # 不用 _warp_trading_only：周五/节假日的榜单也要补，任务内部按"有无数据"幂等。
+    if DRAGON_SEAT_ENABLED:
+        for _seat_t in DRAGON_SEAT_TIMES:
+            schedule.every().day.at(_seat_t).do(job_refresh_dragon_seat)
 
     # A 级优化：每日盘后增量同步本地历史日K线库 + 向量化刷新 RPS（避开估值 18:10 并发）
     # 时刻是一串而不是一个：baostock 当日 EOD 落地时间不固定（2026-10-16 实测 16:00 跑写 0 条），
@@ -1924,6 +2006,9 @@ def run_scheduler(register_only: bool = False):
     print(f'[定时任务]   - {PUSH_GATE_SHADOW_EVENING_TIME}: 推送超价闸门影子回填（按推送价买→次日开盘卖'
           f'毛/净腿，历史缺行自愈；只记录不拦推送，'
           f'{"已启用" if PUSH_GATE_SHADOW_ENABLED else "默认关"}）')
+    print(f'[定时任务]   - {DRAGON_SHADOW_BACKFILL_TIME}: 龙头影子臂前向成交回填'
+          f'（下一根分钟bar成交→T+1开盘卖，只补 fill_price IS NULL 的九列；'
+          f'{"已启用" if DRAGON_SHADOW_BACKFILL_ENABLED else "默认关"}）')
     print(f'[定时任务]   - {MINUTE5_FORWARD_TIME}: 5分钟线前向采集（活跃票，落 minute_5m；'
           f'{"已启用" if MINUTE5_FORWARD_ENABLED else "默认关"}）')
     print(f'[定时任务]   - 每周{"一二三四五六日"[EVAL_LAB_WEEKDAY]} {EVAL_LAB_TIME}: '
@@ -1939,6 +2024,9 @@ def run_scheduler(register_only: bool = False):
           f'{"仅交易日——周末没有新收盘价" if SLOW_DATA_VALUATION_TRADING_ONLY else "每日（含周末，改造前行为）"}）')
     print(f'[定时任务]   - {",".join(SCHEDULE_MARKET_ALERT_TIMES)}: 大盘风险预警自动扫描（仅交易日）')
     print(f'[定时任务]   - {SMART_MONEY_UPDATE_TIME}: 刷新龙虎榜+北向资金数据（刷新至最近已收盘交易日）')
+    if DRAGON_SEAT_ENABLED:
+        print(f'[定时任务]   - {",".join(DRAGON_SEAT_TIMES)}: 龙虎榜席位明细落库'
+              f'（纯展示信息卡；第二档强制补齐，不进评分/推送）')
     if KLINE_HISTORY_ENABLED:
         _sync_slots = ' / '.join(KLINE_HISTORY_SYNC_TIMES)
         print(f'[定时任务]   - {_sync_slots}: 增量同步本地历史日K线库 + 向量化刷新 RPS'
