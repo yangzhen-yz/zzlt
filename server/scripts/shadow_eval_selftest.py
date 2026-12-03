@@ -195,6 +195,17 @@ ck(SE._verdict(GOOD, BAD, 3, 10, 10) == (False, '样本不足'),
    '真名单天数 3 < 10 → 同样的数也不给结论')
 ck(SE._verdict(dict(GOOD, n=5), BAD, 10, 10, 10) == (False, '样本不足'),
    f'放行只有 5 次（<{SE.MIN_EVENTS}）→ 一根票就能拧方向，不给结论')
+# 2026-12-03：CI 跨 0 时不许说"支持上线"（11-16~12-01 连续 10 天真发生过）
+g, dg = SE._ci_guard('支持上线：放行票优于被挡票', [-1.0, 4.2])
+ck(dg is True and g.startswith('证据不足'), f'CI 跨 0 → 降级为证据不足（实得 {g}）')
+g2, dg2 = SE._ci_guard('支持上线：放行票优于被挡票', [0.3, 4.2])
+ck(dg2 is False and g2.startswith('支持上线'), f'CI 下界 >0 才保留支持上线（实得 {g2}）')
+g3, dg3 = SE._ci_guard('支持上线：放行票优于被挡票', [0.0, 4.2])
+ck(dg3 is True, 'CI 下界正好 =0 仍算跨 0（不许拿等号当证据）')
+g4, dg4 = SE._ci_guard('不支持：被挡票反而更好（这套周期规则在削收益）', [-4.2, 1.0])
+ck(dg4 is False and g4.startswith('不支持'), f'保守方向不动（实得 {g4}）')
+g5, dg5 = SE._ci_guard('支持上线：放行票优于被挡票', None)
+ck(dg5 is False and g5.startswith('支持上线'), 'CI 算不出来时保持原判（不因缺数据改口径）')
 
 print('\n[6] 每日落库：幂等 + 读回')
 one = SE.record_daily()

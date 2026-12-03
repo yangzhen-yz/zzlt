@@ -128,6 +128,42 @@ def verify_backup(dst: str) -> str:
         conn.close()
 
 
+def _name_epoch(dirname: str):
+    """从 `db_backup_YYYYMMDD_HHMMSS` 目录名解析出创建时刻（epoch 秒）；解析不了返回 None。
+
+    为什么不能只靠 mtime（2026-12-03 修）：`prune()` 原来用目录 mtime 判过期，
+    但**目录 mtime 会被任何 touch 重置**——实测 11-21~11-27 那 7 个备份目录的 mtime
+    全被改成了 11-28 11:41:20（某次批量操作/拷贝所致），于是它们永远"只有 5.4 天"，
+    7 天保留策略整条失效：12-03 时堆了 13 个目录 ≈ 8.7GB，而 D 盘已用 92%。
+    目录名里的时间戳是不可变的，才是真正的创建时刻。
+    """
+    if not dirname.startswith('db_backup_'):
+        return None
+    tail = dirname[len('db_backup_'):]
+    for fmt in ('%Y%m%d_%H%M%S', '%Y%m%d'):
+        try:
+            return time.mktime(time.strptime(tail, fmt))
+        except ValueError:
+            continue
+    return None
+
+
+def _backup_epoch(info: dict):
+    """一个备份目录的"创建时刻"，按可信度依次取：
+    manifest.createdAt → 目录名 → 目录 mtime（最后兜底，只在名字不规范时用）。"""
+    created = info.get('createdAt')
+    if created:
+        for fmt in ('%Y%m%d_%H%M%S', '%Y%m%d'):
+            try:
+                return time.mktime(time.strptime(str(created), fmt))
+            except ValueError:
+                continue
+    by_name = _name_epoch(info.get('dir', ''))
+    if by_name is not None:
+        return by_name
+    return info.get('mtime')
+
+
 def _list_backups(server_dir: str = SERVER_DIR):
     root = os.path.join(server_dir, 'analysis_out')
     if not os.path.isdir(root):
@@ -141,6 +177,14 @@ def _list_backups(server_dir: str = SERVER_DIR):
             continue
         man = os.path.join(full, 'manifest.json')
         info = {'dir': d, 'mtime': os.path.getmtime(full)}
+        # 实际占盘：manifest 的 bytes 是按 files[] 求和，**同一库出现两条记录时会翻倍**
+        # （11-24 那份 ok/failed 各一条，`--list` 显示 ~1340MB，实际 670MB）。这里直接 stat。
+        try:
+            info['diskBytes'] = sum(
+                os.path.getsize(os.path.join(r, f))
+                for r, _dirs, fs in os.walk(full) for f in fs)
+        except OSError:
+            info['diskBytes'] = None
         if os.path.exists(man):
             try:
                 with open(man, encoding='utf-8') as fh:
@@ -148,6 +192,7 @@ def _list_backups(server_dir: str = SERVER_DIR):
                 info['mode'] = m.get('mode')
                 info['files'] = len(m.get('files', []))
                 info['bytes'] = sum(x.get('bytes', 0) for x in m.get('files', []))
+                info['createdAt'] = m.get('createdAt')
             except Exception:
                 info['mode'] = '?'
         out.append(info)
@@ -155,13 +200,19 @@ def _list_backups(server_dir: str = SERVER_DIR):
 
 
 def prune(server_dir: str = SERVER_DIR, keep_days: int = 7, dry_run: bool = False):
-    """删除超过 keep_days 天的备份目录；并硬上限 30 个（保留最新）。"""
+    """删除超过 keep_days 天的备份目录；并硬上限 30 个（保留最新）。
+
+    过期判据用 `_backup_epoch()`（manifest.createdAt → 目录名 → mtime），**不用目录 mtime**：
+    mtime 会被 touch/拷贝重置，一旦被重置，旧备份就永远不到期（2026-12-03 实测
+    7 个旧目录 mtime 被改成同一天，13 个目录 / 8.7GB 全留着）。
+    """
     backups = _list_backups(server_dir)
     now = time.time()
     cutoff = now - keep_days * 86400
     removed = []
     for b in backups:
-        if b['mtime'] < cutoff:
+        ts = _backup_epoch(b)
+        if ts is not None and ts < cutoff:
             full = os.path.join(server_dir, 'analysis_out', b['dir'])
             if dry_run:
                 removed.append((b['dir'], 'age'))
@@ -266,10 +317,14 @@ def main():
 
     if args.list:
         for b in _list_backups(args.server_dir):
-            mb = b.get('bytes', 0) / 1024 / 1024
+            disk = b.get('diskBytes')
+            mb = (disk if disk is not None else b.get('bytes', 0)) / 1024 / 1024
+            ts = _backup_epoch(b)
+            age = ('%.1fd' % ((time.time() - ts) / 86400)) if ts else '?'
             print(f"{b['dir']:<28} mode={b.get('mode','?'):<12} "
-                  f"files={b.get('files','?'):<3} ~{mb:.0f}MB  "
-                  f"mtime={time.strftime('%Y-%m-%d %H:%M', time.localtime(b['mtime']))}")
+                  f"files={b.get('files','?'):<3} {mb:>6.0f}MB  "
+                  f"created={time.strftime('%Y-%m-%d %H:%M', time.localtime(ts)) if ts else '?'}"
+                  f"  age={age}")
         return
     run_backup(args.mode, args.server_dir, args.keep_days, args.dry_run)
 

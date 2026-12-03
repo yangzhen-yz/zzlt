@@ -296,6 +296,21 @@ def build_events(logs, conn, kconn):
 MIN_EVENTS = 20        # 单组少于 20 次就不配参与判定：放行/被挡各只有几只时，一根票就把方向拧过去
 
 
+def _ci_guard(verdict: str, ci_gap):
+    """95%CI 跨 0 时，不许把"点估计为正"写成"支持上线"（2026-12-03）。
+
+    现场：11-16~12-01 连续 10 天 verdict 都是「支持上线：放行票优于被挡票」，
+    而它自己括起来的 CI 一直含 0（如 `[-1.0,+4.2]`、`[-1.8,+2.9]`）——
+    结论与自带证据互相矛盾，容易被读成"可以上线了"。本仓规矩是"宁可不给答案"，
+    所以只降级**风险方向**（支持上线），保守方向的"不支持"不动。
+
+    返回 (verdict, downgraded)。
+    """
+    if not ci_gap or ci_gap[0] > 0 or not str(verdict).startswith('支持上线'):
+        return verdict, False
+    return ('证据不足：点估计为正但 95%CI 跨 0，不能据此上线', True)
+
+
 def _verdict(kc, ec, real_days, n_days, min_days):
     """判定闸门。天数按**真放行名单**的交易日算（real_days），不是按影子日志条数算。
 
@@ -376,6 +391,7 @@ def summarize(events, gap, n_days, kept_src=None, min_days=None):
     else:
         confidence = '低(参考)'
     if enough and ci_gap is not None:
+        verdict, _downgraded = _ci_guard(verdict, ci_gap)
         verdict = (f"{verdict}（n=放行{len(kept_rc)}/被挡{len(excl_rc)}，"
                    f"差值95%CI [{ci_gap[0]:+.1f},{ci_gap[1]:+.1f}]%）")
     return {

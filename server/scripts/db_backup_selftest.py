@@ -111,9 +111,56 @@ def test_discover_excludes_backup():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_prune_ignores_mtime():
+    """反证（2026-12-03 加）：过期判据必须是"目录名里的时间戳"，不能是目录 mtime。
+
+    真 bug 现场：11-21~11-27 那 7 个备份目录的 mtime 被某次批量操作统一改成
+    11-28 11:41:20，于是它们永远"只有 5.4 天"，7 天保留整条失效——12-03 堆了
+    13 个目录 ≈8.7GB，D 盘 92%。这条测试专门守住这个方向。
+    """
+    print('[4] prune 判据不认 mtime（旧名字+新 mtime 必须删；新名字+旧 mtime 必须留）')
+    tmp = tempfile.mkdtemp()
+    try:
+        root = os.path.join(tmp, 'analysis_out')
+        os.makedirs(root)
+        now = time.time()
+        # A) 名字很旧、mtime 却是刚刚 —— 正是被 touch 重置的现场
+        touched_old = os.path.join(root, 'db_backup_20200101_000000')
+        # B) 名字很新、mtime 却被弄成很旧 —— 从别处拷回/还原的现场
+        stale_new = os.path.join(root, 'db_backup_20990101_000000')
+        # C) 名字不规范（解析不出时间）—— 只能退回 mtime
+        weird_old = os.path.join(root, 'db_backup_not_a_date')
+        for d in (touched_old, stale_new, weird_old):
+            os.makedirs(d)
+        os.utime(touched_old, (now, now))
+        old_ts = now - 30 * 86400
+        os.utime(stale_new, (old_ts, old_ts))
+        os.utime(weird_old, (now - 30 * 86400, now - 30 * 86400))
+
+        removed = m.prune(tmp, keep_days=7, dry_run=False)
+        removed_dirs = [r[0] for r in removed]
+        check('旧名字+新 mtime 仍被删（mtime 不能洗白它）',
+              'db_backup_20200101_000000' in removed_dirs and not os.path.isdir(touched_old))
+        check('新名字+旧 mtime 仍保留（mtime 不能反向带偏）',
+              os.path.isdir(stale_new))
+        check('名字不规范时退回 mtime 判（该删的还是删）',
+              'db_backup_not_a_date' in removed_dirs and not os.path.isdir(weird_old))
+
+        # 再验一次 _backup_epoch 的取值优先级：manifest.createdAt 优先于目录名
+        b = {'dir': 'db_backup_20200101_000000', 'mtime': now, 'createdAt': '20990101_000000'}
+        check('manifest.createdAt 优先于目录名',
+              m._backup_epoch(b) > now)
+        check('没有 manifest 时用目录名',
+              abs(m._backup_epoch({'dir': 'db_backup_20200101_000000', 'mtime': now})
+                  - time.mktime(time.strptime('20200101_000000', '%Y%m%d_%H%M%S'))) < 2)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == '__main__':
     test_backup_one()
     test_prune()
     test_discover_excludes_backup()
+    test_prune_ignores_mtime()
     print(f'\n结果：通过 {PASS}，失败 {FAIL}')
     sys.exit(1 if FAIL else 0)
