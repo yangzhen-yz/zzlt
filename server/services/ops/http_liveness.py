@@ -83,7 +83,7 @@ from app.config import (HTTP_LIVENESS_ENABLED, HTTP_LIVENESS_FAIL_STREAK,
                         HTTP_LIVENESS_HEAL_COOLDOWN_MIN, HTTP_LIVENESS_HOST,
                         HTTP_LIVENESS_INTERVAL_SEC, HTTP_LIVENESS_PATH,
                         HTTP_LIVENESS_PORT, HTTP_LIVENESS_START_GRACE_SEC,
-                        HTTP_LIVENESS_TIMEOUT_SEC)
+                        HTTP_LIVENESS_TIMEOUT_SEC, WECOM_OPS_NOTIFY_DAILY_LIMIT)
 
 __all__ = ['probe', 'check_once', 'handle', 'start_watchdog', 'stop_watchdog',
            'is_enabled', 'state_snapshot']
@@ -91,6 +91,9 @@ __all__ = ['probe', 'check_once', 'handle', 'start_watchdog', 'stop_watchdog',
 # 本文件在 server/services/ops/ 下，到 server 根要往上走三层（ops→services→server）。
 SERVER_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 FLAG_REL = os.path.join('data', 'backend_restart_requested')
+# 运维通知共享计数（2026-12-03）：与仓库外看护脚本 backend_watchdog / tunnel_watch 共用同一文件，
+# 格式 `YYYY-MM-DD|N`。放在 server/data 下，后端进程内可直接读写；守护脚本侧持有同一绝对路径。
+OPS_NOTIFY_COUNT_REL = os.path.join('data', 'ops_notify_count.txt')
 
 # 进程内状态：重启即清零（运维告警不建表，审计看 server/logs/server_supervised.log）
 _STATE: Dict[str, Any] = {
@@ -328,13 +331,72 @@ def _render(res: Dict[str, Any], now: datetime) -> str:
     ])
 
 
+def _ops_count_path() -> str:
+    """运维通知共享计数文件（自测可改 SERVER_DIR 指到临时目录，不碰线上计数）。"""
+    return os.path.join(SERVER_DIR, OPS_NOTIFY_COUNT_REL)
+
+
+def _ops_today() -> int:
+    """今天已发几条运维通知；日期不符/文件不存在都算 0。"""
+    try:
+        with open(_ops_count_path(), 'r', encoding='utf-8') as f:
+            day, _, n = (f.read() or '').partition('|')
+        return int(n) if day == datetime.now().strftime('%Y-%m-%d') else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def _ops_mark_sent() -> None:
+    """发送成功后占一个额度。先读后写 + 临时文件 replace，避免写一半留下坏文件。"""
+    try:
+        path = _ops_count_path()
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+            f.write('%s|%d' % (datetime.now().strftime('%Y-%m-%d'), _ops_today() + 1))
+        os.replace(tmp, path)
+    except Exception as e:
+        print(f'[后端自愈] 运维通知计数写入失败: {type(e).__name__}: {e}')
+
+
+def _ops_has_quota() -> bool:
+    """自愈通知与看护脚本共用「运维通知每天最多 N 条」额度（2026-12-03 用户选 A）。
+
+    旧行为是两套限额各算各的：页面那个 N 只约束仓库外看护（重启完成/隧道拉起），
+    自愈通知走 alert_throttle 的另一套 2 次/日，于是同一次故障会收到「已写标志」+
+    「重启完成」两条（12-03 17:19/17:20 实拍）。现在两边读写同一个计数文件。
+
+    读限额或计数失败时**照样发**：告警优先，宁可多推一条也不能哑掉。
+    """
+    try:
+        limit = int(_cfg('ops_notify_daily_limit', WECOM_OPS_NOTIFY_DAILY_LIMIT))
+    except Exception:
+        limit = int(WECOM_OPS_NOTIFY_DAILY_LIMIT)
+    if limit <= 0:
+        print('[后端自愈] 运维通知上限为 0，本条只写日志不推送（重启标志照写）')
+        return False
+    sent = _ops_today()
+    if sent >= limit:
+        print(f'[后端自愈] 今日运维通知已推 {sent}/{limit} 条，本条只写日志不推送'
+              '（重启标志照写，看护会正常执行）')
+        return False
+    return True
+
+
 def _send(text: str) -> bool:
+    if not _ops_has_quota():
+        return False
     try:
         from services.ops.alert_throttle import push_non_stock_alert
-        return push_non_stock_alert(text, source='http_liveness')
+        ok = bool(push_non_stock_alert(text, source='http_liveness'))
     except Exception as e:
         print(f'[后端自愈] 推送失败（不影响标志）: {e}')
         return False
+    if ok:
+        _ops_mark_sent()
+    return ok
 
 
 def _write_flag(res: Dict[str, Any]) -> bool:

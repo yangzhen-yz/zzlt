@@ -121,6 +121,8 @@ WECOM_PUSH_POOL_TOP_N = 60              # 海选池按 20 日强度取前 N 只�
 WECOM_PUSH_REC_TOP_N = 5                # 再把当日已生成推荐的前 N 只一起盯（它们可能还在涨）
 WECOM_PUSH_DAILY_LIMIT = 6              # 达标推送每天最多几只票（与持仓快反的额度分开算）
 WECOM_OPS_NOTIFY_DAILY_LIMIT = 2       # 运维通知类（服务重启/自愈/隧道拉起）每天最多推几条；页面用 ops_notify_daily_limit 可调（live 即时生效）
+# 2026-12-03：自愈通知（http_liveness）与仓库外看护脚本共用这份额度与计数文件
+# server/data/ops_notify_count.txt（格式 YYYY-MM-DD|N），不再各算各的。
 # 命中这些矩阵档位就不推（2026-10-16 分钟矩阵实测的明确负期望档）；
 # "当天不追/不接力"只做标注不删，避免又变成一个没人知道的黑箱否决。
 WECOM_PUSH_MATRIX_VETO = ('排除', '减仓日')

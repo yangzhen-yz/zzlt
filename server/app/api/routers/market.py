@@ -17,6 +17,28 @@ async def auction_latest_api(date_str: str = ''):
     return {"success": True, "data": {'date': day, 'n': len(rows), 'items': rows[:300]}}
 
 
+@router.get("/api/dragon-seat/board", tags=["复盘"])
+async def dragon_seat_board_api(date: str = '', top: int = 0):
+    """人气榜 TOP N × 当日龙虎榜席位净买卖（纯展示，盘后数据）。"""
+    from services.data.dragon_seat import load_board
+    try:
+        data = await asyncio.to_thread(load_board, date, top or None)
+        return {"success": True, "data": data}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f'席位明细读取失败: {type(e).__name__}: {e}')
+
+
+@router.post("/api/dragon-seat/refresh", tags=["复盘"])
+async def dragon_seat_refresh_api(date: str = ''):
+    """手动补抓当日席位明细（带节流，失败保留库内旧数据）。"""
+    from services.data.dragon_seat import refresh_day
+    try:
+        data = await asyncio.to_thread(refresh_day, date, True)
+        return {"success": True, "data": data}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f'席位明细刷新失败: {type(e).__name__}: {e}')
+
+
 @router.get("/api/market-predict", tags=["大盘预测"])
 async def get_market_predict_api():
     """获取大盘预测数据（基于主力资金流向的预测）"""

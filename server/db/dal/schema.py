@@ -567,6 +567,49 @@ def init_db():
         cursor.execute('''
             CREATE INDEX IF NOT EXISTS idx_dragon_tiger_daily
             ON dragon_tiger_daily (trade_date)''')
+        # 龙虎榜席位明细（2026-12-03）：dragon_tiger_daily 只有个股汇总，
+        # 截图里"呼家楼/章盟主净买卖多少"是席位级数据，单独落这张表。
+        # row_key 由东财原始行关键字段算 md5：买卖两侧 report 有 160+ 行重复，
+        # 用 (trade_date,row_key) 做主键才能既去重又保留同一席位不同上榜原因的多行。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS dragon_seat_daily (
+                trade_date TEXT NOT NULL,
+                row_key    TEXT NOT NULL,
+                symbol     TEXT NOT NULL,
+                code       TEXT NOT NULL,
+                name       TEXT,
+                seat_code  TEXT,
+                seat_name  TEXT NOT NULL,
+                buy_amt    REAL,
+                sell_amt   REAL,
+                net_amt    REAL,
+                rise_prob_3d REAL,
+                explanation TEXT,
+                trade_id   TEXT,
+                source     TEXT DEFAULT 'eastmoney',
+                created_at TEXT,
+                PRIMARY KEY (trade_date, row_key))''')
+        cursor.execute('''
+            CREATE INDEX IF NOT EXISTS idx_dragon_seat_daily
+            ON dragon_seat_daily (trade_date, symbol)''')
+        # 营业部→游资绰号（民间称呼，仅供识别，非官方标注）。
+        # keyword 用包含匹配，priority 大的优先；原文始终在卡片副标题保留，避免绰号误导。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS dragon_seat_alias (
+                keyword   TEXT PRIMARY KEY,
+                alias     TEXT NOT NULL,
+                priority  INTEGER DEFAULT 1,
+                note      TEXT DEFAULT '',
+                updated_at TEXT)''')
+        # 龙虎席位整包按日存档（2026-12-03）：同收评 daily_market_reviews，
+        # 落库成功后把当天榜单结果冻成整包 JSON，回看哪天读哪天，
+        # 排名/跳号/涨跌幅都不再随"当前热搜快照"漂移。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS dragon_seat_board_snapshot (
+                board_date TEXT PRIMARY KEY,
+                board_json TEXT NOT NULL,
+                as_of      TEXT,
+                created_at TEXT)''')
         # 动态热门板块链（2026-10-31，行动台主题卡）：当天从财联社概念榜选出的前 3 个板块
         # 及核心成分。只做展示，不进选股；成分明细同时写 theme_member_daily（chain_id 作 theme）。
         # 落库目的有二：重启后先显示最近一次的链（不必等接口），以及回溯"当天为什么是它"。
