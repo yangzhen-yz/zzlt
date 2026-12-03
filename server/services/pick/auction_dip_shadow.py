@@ -213,18 +213,34 @@ def _read_auction(conn, day: str) -> List[Dict]:
         return []
 
 
-def _read_pending(conn) -> List[tuple]:
+def _read_pending(conn, as_of: Optional[str] = None) -> List[tuple]:
     """三条腿或基准还缺的行（表没建时返回空）。形状：
     (pool_date, symbol, gap_pct, intraday_ret_pct, next_open_ret_pct, total_open_ret_pct, bench_intraday_pct)
-    后四列既判"哪条还缺"，也供合计腿复用已填的日内值。"""
+    后四列既判"哪条还缺"，也供合计腿复用已填的日内值。
+
+    `as_of`（判定日，2026-12-03 加）：给了就**剔掉"日内腿与基准都已填、只差隔夜腿、且
+    pool_date ≥ as_of"的行**。隔夜腿要 T+1 开盘价，as_of 当天那根K线还不存在，留着它
+    只会让 `run_evening` 把当天整个竞价范围（≈2334 只）的日K重读一遍、算出基准再原样
+    丢掉——实测 12-03 那晚 71 行待补里 70 行属于这一类，纯空跑。
+    当天行若日内腿/基准还缺，**照旧返回**（收盘日K入库后当晚就该补上，不能一刀切按日期砍）。
+    """
     try:
-        return conn.execute(
+        rows = conn.execute(
             'SELECT pool_date, symbol, gap_pct, intraday_ret_pct, next_open_ret_pct, '
             'total_open_ret_pct, bench_intraday_pct FROM auction_dip_shadow '
             'WHERE intraday_ret_pct IS NULL OR next_open_ret_pct IS NULL '
             'OR total_open_ret_pct IS NULL OR bench_intraday_pct IS NULL').fetchall()
     except Exception:
         return []
+    if not as_of:
+        return rows
+    out = []
+    for r in rows:
+        only_overnight = r[3] is not None and r[6] is not None   # 日内腿、基准都已回填
+        if only_overnight and str(r[0]) >= str(as_of):
+            continue
+        out.append(r)
+    return out
 
 
 def _read_bars(codes: List[str], d0: str, d1: str) -> Dict[str, List[tuple]]:
@@ -467,6 +483,7 @@ def run_evening(now: Optional[datetime] = None) -> Dict:
     if not enabled():
         return {'enabled': False, 'healed': 0}
     now = now or datetime.now()
+    today = now.strftime('%Y-%m-%d')
     ts = now.strftime('%Y-%m-%d %H:%M:%S')
     from db.database import get_db_conn
     try:
@@ -474,11 +491,20 @@ def run_evening(now: Optional[datetime] = None) -> Dict:
             return {'enabled': True, 'healed': 0, 'error': '建表失败'}
         conn = get_db_conn()
         try:
-            pending = _read_pending(conn)
+            pending = _read_pending(conn, as_of=today)
             dates = sorted({str(p[0]) for p in pending})
-            universe = {d: [str(r[0])[-6:] for r in conn.execute(
-                'SELECT symbol FROM auction_snapshot WHERE trade_date=?', (d,)).fetchall()]
-                for d in dates}
+            # 基准只在"该日确实有基准缺口"时才需要整个竞价范围；否则只需待补那几只票的K线。
+            # 2026-12-03 改：原来无条件读全范围（≈2334 只/日），只为算一个随后被
+            # `have_b is not None` 原样丢弃的基准，每晚白读 5 批K线。
+            need_bench = {d for d in dates
+                          if any(p[6] is None for p in pending if str(p[0]) == d)}
+            universe = {}
+            for d in dates:
+                if d in need_bench:
+                    universe[d] = [str(r[0])[-6:] for r in conn.execute(
+                        'SELECT symbol FROM auction_snapshot WHERE trade_date=?', (d,)).fetchall()]
+                else:
+                    universe[d] = []   # 不读范围；build_heals 算出的基准会因 have_b 已填而丢弃
         finally:
             conn.close()
         if not pending:
@@ -488,7 +514,11 @@ def run_evening(now: Optional[datetime] = None) -> Dict:
             base = datetime.strptime(d, '%Y-%m-%d')
             d0 = (base - timedelta(days=KLINE_PAD_DAYS)).strftime('%Y-%m-%d')
             d1 = (base + timedelta(days=KLINE_PAD_DAYS)).strftime('%Y-%m-%d')
-            bars_by_date[d] = _read_bars(universe.get(d, []), d0, d1)
+            if universe.get(d):
+                codes = universe[d]
+            else:   # 只读这一天的待补票，不读整个范围
+                codes = sorted({str(p[1])[-6:] for p in pending if str(p[0]) == d})
+            bars_by_date[d] = _read_bars(codes, d0, d1)
         heals = build_heals(pending, bars_by_date, universe)
         conn = get_db_conn()
         try:
@@ -497,8 +527,9 @@ def run_evening(now: Optional[datetime] = None) -> Dict:
         finally:
             conn.close()
         print(f'[竞价低吸影子] 回填 {healed} 行（待补 {len(pending)} 行 / {len(dates)} 天，'
-              f'缺K线的继续留 NULL）')
-        return {'enabled': True, 'healed': healed, 'pending': len(pending), 'dates': dates}
+              f'缺K线的继续留 NULL；全范围基准只读 {len(need_bench)} 天）')
+        return {'enabled': True, 'healed': healed, 'pending': len(pending),
+                'dates': dates, 'bench_dates': sorted(need_bench)}
     except Exception as e:
         print(f'[竞价低吸影子] 回填轮失败: {type(e).__name__}: {e}')
         return {'enabled': True, 'healed': 0, 'error': f'{type(e).__name__}: {e}'}
@@ -512,6 +543,8 @@ def evaluate(min_days: int = MIN_DAYS, forward_from: Optional[str] = None) -> Di
     from db.database import get_db_conn
     conn = get_db_conn()
     out: Dict = {'ready': False, 'pass': False, 'days': 0, 'rows': 0,
+                 'days_with_rows': 0, 'dropped_days': [],
+                 'bench_scope_by_day': {}, 'bench_scope_steps': [],
                  'min_days': min_days, 'forward_from': forward_from,
                  'arms': {}, 'deep_dip': {}, 'chase_counterfactual': {},
                  'feeModel': '策略与基准均扣双边0.152%比例近似费用',
@@ -520,14 +553,21 @@ def evaluate(min_days: int = MIN_DAYS, forward_from: Optional[str] = None) -> Di
                  'clockRule': '数有可比行（日内腿已回填）的日子；对照的是涨停池×竞价快照，'
                               '不依赖推荐批次（第19条统一口径的例外，同第17条炸板影子）'}
     try:
-        rows = conn.execute(
+        all_rows = conn.execute(
             'SELECT pool_date, arm, buyable, intraday_ret_pct, next_open_ret_pct, '
-            'bench_intraday_pct FROM auction_dip_shadow '
-            'WHERE intraday_ret_pct IS NOT NULL').fetchall()
+            'bench_intraday_pct FROM auction_dip_shadow').fetchall()
         if forward_from:
-            rows = [r for r in rows if str(r[0]) >= forward_from]
+            all_rows = [r for r in all_rows if str(r[0]) >= forward_from]
+        rows = [r for r in all_rows if r[3] is not None]
+        # 有行但整日没有一条日内腿 ⇒ 该日进不了裁决。以前这里**静默少一天**：
+        # days 直接少 1、没有任何字段说明少了哪天、为什么（2026-12-03 加）。
+        # 常见原因：该日 auction_snapshot 采集失败（竞价事后补不回）或日K缺该日。
+        days_all = {str(r[0]) for r in all_rows}
+        days_used = {str(r[0]) for r in rows}
+        out['days_with_rows'] = len(days_all)
+        out['dropped_days'] = sorted(days_all - days_used)
         out['rows'] = len(rows)
-        out['days'] = len({str(r[0]) for r in rows})
+        out['days'] = len(days_used)
         for arm in ARMS:
             vals = [float(r[3]) - FEE_PCT for r in rows if r[1] == arm]
             if not vals:
@@ -575,6 +615,31 @@ def evaluate(min_days: int = MIN_DAYS, forward_from: Optional[str] = None) -> Di
         out['pass'] = bool(out['ready'] and t_ok and pos_ok and ex_ok)
         out['checks'] = {'days_ok': out['ready'], 'excess_ok': ex_ok,
                          't_ok': t_ok, 'pos_ok': pos_ok}
+        # 基准分母逐日记下来（2026-12-03 加）。它不是常数，会按周**台阶式**变：
+        # 市值表周日 18:30 刷新一次，跌破 35 亿下限的票不会当天掉、而是集中到下一个
+        # 交易日一起掉出范围——实测 11-07 刷新（3643 只）→ 11-09 掉 77 只；
+        # 11-29 刷新（1598 只）→ 11-30 掉 51 只；抽样掉出的票市值全在 25~35 亿。
+        # 跨月比较超额时必须看得见分母变了，否则会把"范围缩小"读成"策略变好/变差"。
+        scope: Dict[str, int] = {}
+        for d in sorted(days_used):
+            try:
+                scope[d] = int(conn.execute(
+                    'SELECT COUNT(*) FROM auction_snapshot WHERE trade_date=?',
+                    (d,)).fetchone()[0])
+            except Exception:
+                pass
+        out['bench_scope_by_day'] = scope
+        steps, prev = [], None
+        for d in sorted(scope):
+            n = scope[d]
+            if prev and abs(n - prev) / prev > 0.01:      # 1% 以上算一次口径跳变
+                steps.append({'date': d, 'from': prev, 'to': n})
+            prev = n
+        out['bench_scope_steps'] = steps
+        if out['dropped_days']:
+            print(f'[竞价低吸影子] 注意：{len(out["dropped_days"])} 个有行的日子没有一条日内腿、'
+                  f'未进裁决 → {", ".join(out["dropped_days"])}'
+                  f'（多为当日 auction_snapshot 采集失败或日K缺该日；竞价事后补不回）')
     except Exception as e:
         out['error'] = f'{type(e).__name__}: {e}'
     finally:

@@ -169,6 +169,38 @@ def _lazy_start_scheduler():
     run_scheduler()
 
 @asynccontextmanager
+def _log_db_identity() -> None:
+    """启动第一屏打印「真正在用的主库」：路径 + 体积 + 表数（2026-12-03）。
+
+    为什么值得一行日志：11-05 `database.py` 拆成 `dal_state` + DAL 之后，`SQLITE_DB_PATH`
+    有门面副本，出现过"看着改了其实没改、照样写生产库"（见 `db/database.py::use_db_path`
+    的注释）；另一头也见过 0 字节的空库躺在新目录里（12-03 20:39 `server/data/gupiao.db`
+    凭空出现，来源未查清）。一旦哪条路径解析到空库，症状不是报错而是**读出来全是空**——
+    页面没数据、统计为 0，然后从"服务是不是挂了"开始猜两小时。
+
+    把路径/体积/表数打在启动横幅里，这类错配一眼可见，也不用为它建一套运行时守卫。
+    读表数用 `mode=ro` 只读打开，且只在文件非空时才读，绝不在启动路径上创建任何库文件。
+    """
+    try:
+        from db.database import current_db_path
+        p = current_db_path()
+        size = os.path.getsize(p) if os.path.exists(p) else 0
+        tables = 0
+        if size:
+            import sqlite3
+            uri = 'file:' + p.replace('\\', '/') + '?mode=ro'
+            c = sqlite3.connect(uri, uri=True, timeout=5)
+            try:
+                tables = c.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+            finally:
+                c.close()
+        flag = '' if (size and tables) else '  <== 空库/无表，先查路径是否解析错'
+        print(f'[初始化] 主库 {p}（{size / 1048576:.1f}MB，{tables} 张表）{flag}')
+    except Exception as e:      # 自检本身绝不影响启动
+        print(f'[初始化] 主库自检失败（不影响启动）: {type(e).__name__}: {e}')
+
+
 async def lifespan(app: FastAPI):
     global _last_scan_result, _last_scan_date, _last_scan_ts
     # 2026-10-24（性能）：扩容 asyncio.to_thread 默认线程池。
@@ -185,6 +217,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f'[初始化] to_thread 线程池扩容失败（沿用默认池）: {e}')
     init_db()
+    _log_db_identity()
     # 2026-11-16 性能·收评缓存提前回填：原来收评缓存是在 core/scheduler.py 的
     # `_prewarm_misc` 段里算的，而 GIL 根治后一次性预热合并进 `warm_rest` 单个
     # 子进程、串行跑完整条链才整体 pickle 回填主进程。收评段本身只要 ~133ms，

@@ -16,6 +16,8 @@
   [8] 开关关掉 → 不建表、不写行，逐字节等于改造前；
   [9] evaluate：天数不足 ready=False；单日天大超额也 pass=False（t 算不出来）；
       cluster_stats 按日聚类已知值对数；
+  [9.1] _read_pending(as_of)：只差隔夜腿且日期≥as_of 的不再重算；缺日内腿的当天行照旧返回；
+  [9.2] evaluate 不许静默丢日：整日无日内腿 → dropped_days 点名，days_with_rows 对得上；
   [10] SPEC 注册：key/cfg/kind/live 对得上；
   [11] 真库泄漏反证：生产库里不许出现自测假票（9999xx）。
 全程临时库（use_db_path）+ 临时日K库，真库只读打开做泄漏检查，一个字节都没写。
@@ -290,6 +292,82 @@ ck(ev['chase_counterfactual']['days'] == 1, 'chase 反事实也在记（止血�
 evf = ads.evaluate(forward_from='2026-11-09')
 ck(evf['days'] == 0 and evf['ready'] is False and evf['rows'] == 0,
    f'forward_from 把回溯基线挡在钟外（自测数据是 11-05），实得 days={evf["days"]}')
+
+# ========== [9.1] _read_pending 的 as_of 过滤（2026-12-03 加） ==========
+print('[9.1] _read_pending(as_of)：只差隔夜腿+当天 → 剔；缺日内腿的当天行照旧返回')
+conn = sqlite3.connect(_TMP)
+conn.execute("INSERT INTO auction_dip_shadow (pool_date, prev_date, symbol, name, arm, gap_pct, "
+             "intraday_ret_pct, bench_intraday_pct, next_open_ret_pct, total_open_ret_pct, "
+             "created_at, updated_at) VALUES "
+             "('2026-12-03','2026-12-02','999907','自测票庚','deep_dip',-5.0,1.0,0.2,NULL,NULL,'x','x')")
+conn.execute("INSERT INTO auction_dip_shadow (pool_date, prev_date, symbol, name, arm, gap_pct, "
+             "intraday_ret_pct, bench_intraday_pct, next_open_ret_pct, total_open_ret_pct, "
+             "created_at, updated_at) VALUES "
+             "('2026-12-03','2026-12-02','999908','自测票辛','deep_dip',-4.0,NULL,NULL,NULL,NULL,'x','x')")
+conn.commit()
+p_all = {r[1] for r in ads._read_pending(conn)}
+p_today = {r[1] for r in ads._read_pending(conn, as_of='2026-12-03')}
+p_next = {r[1] for r in ads._read_pending(conn, as_of='2026-12-04')}
+conn.close()
+ck('999907' in p_all and '999907' not in p_today,
+   f'只差隔夜腿 + 当天 → 剔掉（T+1 那根K线还不存在，留着只会把整个范围重读一遍），实得 {sorted(p_today)}')
+ck('999908' in p_today, '缺日内腿的当天行**照旧返回**（收盘日K入库后当晚就该补，不能一刀切按日期砍）')
+ck('999907' in p_next, '换到次日视角它就可补 → 过滤是"当天+只差隔夜"两个条件同时成立，不是只看日期')
+r91 = ads.run_evening()
+ck(r91.get('pending') == 1 and (r91.get('dates') or []) == ['2026-12-03'],
+   f'run_evening 只留真能补的 1 行（999907 被剔、999908 留下），实得 {r91}')
+ck(r91.get('bench_dates') == ['2026-12-03'],
+   f'只有真缺基准的日子才读整个竞价范围，实得 {r91.get("bench_dates")}')
+conn = sqlite3.connect(_TMP)
+conn.execute("DELETE FROM auction_dip_shadow WHERE symbol IN ('999907','999908')")
+conn.commit()
+conn.close()
+
+# ========== [9.2] evaluate 不许静默丢日（2026-12-03 加） ==========
+print('[9.2] evaluate：整日无日内腿的日子必须点名报出来')
+conn = sqlite3.connect(_TMP)
+conn.execute("INSERT INTO auction_dip_shadow (pool_date, prev_date, symbol, name, arm, gap_pct, "
+             "created_at, updated_at) VALUES "
+             "('2026-11-06','2026-11-05','999909','自测票壬','mild_dip',-1.0,'x','x')")
+conn.commit()
+conn.close()
+ev2 = ads.evaluate()
+ck('2026-11-06' in ev2['dropped_days'],
+   f'有行但整日无一条日内腿 → dropped_days 点名，实得 {ev2["dropped_days"]}')
+ck(ev2['days_with_rows'] == ev2['days'] + len(ev2['dropped_days']),
+   f'days_with_rows = days + dropped 条数（以前直接少一天、无从发现），实得 '
+   f'{ev2["days_with_rows"]}/{ev2["days"]}/{len(ev2["dropped_days"])}')
+ck(ev2['days'] == 1, f'被丢的日子不进裁决样本（天数口径没变），实得 days={ev2["days"]}')
+conn = sqlite3.connect(_TMP)
+conn.execute("DELETE FROM auction_dip_shadow WHERE symbol='999909'")
+conn.commit()
+conn.close()
+
+# ========== [9.3] 基准分母逐日记账（2026-12-03 加） ==========
+print('[9.3] evaluate：基准分母（当日竞价范围只数）逐日可见，跳变要点名')
+ck(ev2['bench_scope_by_day'].get('2026-11-05') == 4,
+   f'当日竞价范围 4 只如实记账，实得 {ev2["bench_scope_by_day"]}')
+ck(ev2['bench_scope_steps'] == [], f'只有一天时没有"跳变"可言，实得 {ev2["bench_scope_steps"]}')
+conn = sqlite3.connect(_TMP)
+conn.execute("INSERT INTO auction_dip_shadow (pool_date, prev_date, symbol, name, arm, gap_pct, "
+             "intraday_ret_pct, bench_intraday_pct, created_at, updated_at) VALUES "
+             "('2026-11-06','2026-11-05','999910','自测票癸','deep_dip',-5.0,1.0,0.2,'x','x')")
+conn.executemany(
+    'INSERT INTO auction_snapshot (trade_date,symbol,name,auction_price,prev_close,gap_pct,'
+    'fetched_at) VALUES (?,?,?,?,?,?,?)',
+    [('2026-11-06', '9999%02d' % (20 + i), '范围股', 10.0, 10.0, 0.0, 'x') for i in range(8)])
+conn.commit()
+conn.close()
+ev3 = ads.evaluate()
+ck(ev3['bench_scope_steps'] == [{'date': '2026-11-06', 'from': 4, 'to': 8}],
+   f'分母 4→8 的跳变被点名（跨月比超额时能看见分母变了），实得 {ev3["bench_scope_steps"]}')
+ck(ev3['bench_scope_by_day'] == {'2026-11-05': 4, '2026-11-06': 8},
+   f'两天的分母都记着，实得 {ev3["bench_scope_by_day"]}')
+conn = sqlite3.connect(_TMP)
+conn.execute("DELETE FROM auction_dip_shadow WHERE symbol='999910'")
+conn.execute("DELETE FROM auction_snapshot WHERE trade_date='2026-11-06'")
+conn.commit()
+conn.close()
 
 # ========== [10] SPEC 注册 ==========
 print('[10] SPEC：key/cfg/kind/live 对得上')
