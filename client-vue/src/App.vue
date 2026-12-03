@@ -152,6 +152,14 @@
         >
           <TabBacktest />
         </div>
+        <!-- 龙虎席位（复盘组，2026-12-03）：人气榜 × 龙虎榜席位净买卖，纯展示不进推荐 -->
+        <div
+          :class="['tab-content', { active: activeTab === 'tab-seat' }]"
+          v-show="activeTab === 'tab-seat'"
+          v-if="mountedTabs.has('tab-seat')"
+        >
+          <TabDragonSeat />
+        </div>
         <!-- 接口用量（运维组，2026-10-19）：第三方 API 每日调用计数 + 上限预警，防平台封禁 -->
         <div
           :class="['tab-content', { active: activeTab === 'tab-api-usage' }]"
@@ -235,6 +243,7 @@
   const TabSettings = defineAsyncComponent(() => import('./components/tabs/TabSettings.vue'))
   const TabBacktest = defineAsyncComponent(() => import('./components/tabs/TabBacktest.vue'))
   const TabApiUsage = defineAsyncComponent(() => import('./components/tabs/TabApiUsage.vue'))
+  const TabDragonSeat = defineAsyncComponent(() => import('./components/tabs/TabDragonSeat.vue'))
   const KlineModal = defineAsyncComponent(() => import('./components/KlineModal.vue'))
   const StockDiagModal = defineAsyncComponent(() => import('./components/StockDiagModal.vue'))
 
@@ -259,6 +268,7 @@
     'tab-backtest': '回测曲线',
     'tab-desk': '行动台',
     'tab-api-usage': '接口用量',
+    'tab-seat': '龙虎席位',
   }
   const tabGroups = [
     {
@@ -274,7 +284,7 @@
     {
       key: 'review',
       label: '复盘',
-      tabs: ['tab-review', 'tab-optimization', 'tab-settings', 'tab-backtest'].map(id => ({ id, label: TAB_LABELS[id] })),
+      tabs: ['tab-review', 'tab-seat', 'tab-optimization', 'tab-settings', 'tab-backtest'].map(id => ({ id, label: TAB_LABELS[id] })),
     },
     {
       key: 'ops',

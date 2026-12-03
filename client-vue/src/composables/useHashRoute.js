@@ -32,6 +32,8 @@ const TAB_BY_SEG = {
   backtest: 'tab-backtest',
   // 2026-10-19 同理：漏登记「接口用量」会解析失败落回行动台，表现为"点了没反应"（已实锤）
   'api-usage': 'tab-api-usage',
+  // 2026-12-03 同理：漏登记「龙虎席位」会解析失败落回行动台，同样"点了没反应"
+  seat: 'tab-seat',
 }
 const SEG_BY_TAB = Object.fromEntries(Object.entries(TAB_BY_SEG).map(([k, v]) => [v, k]))
 
