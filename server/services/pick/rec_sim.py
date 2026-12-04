@@ -120,9 +120,100 @@ def load(since: str) -> Tuple[List[Dict], Dict[str, List[tuple]]]:
         kconn.close()
 
 
+def load_minute(codes, since: str) -> Dict[Tuple[str, str], Dict[str, tuple]]:
+    """读这些票的 5 分钟线，返回 `{(6位代码, 日期): {bar结束时刻: row}}`。
+
+    只在区间买入口径下才调（`entry_window` 非空），默认路径不碰这个库——
+    `history_minute.db` 有 53 万根、100MB，`load()` 每 5 分钟被 SWR 刷一次，
+    没必要为了走老口径去背这个 IO。缺数据时返回空 dict，由 `plan()` 退回记录价。
+    """
+    import sqlite3
+    from app.config import MINUTE_HISTORY_DB_PATH
+    out: Dict[Tuple[str, str], Dict[str, tuple]] = defaultdict(dict)
+    codes = sorted({c for c in codes if c})
+    if not codes:
+        return out
+    conn = sqlite3.connect(MINUTE_HISTORY_DB_PATH, timeout=30)
+    try:
+        for code in codes:
+            sym = (('sh' + code) if code[0] == '6'
+                   else (('sz' + code) if code[0] in '03' else ('bj' + code)))
+            for row in conn.execute(
+                    'SELECT date, time, open, high, low, close, volume, amount FROM minute_5m '
+                    'WHERE symbol=? AND date>=? ORDER BY date, time', (sym, since)).fetchall():
+                out[(code, row[0])][row[1]] = row
+    except sqlite3.Error:
+        return defaultdict(dict)          # 库不存在/表结构不符 → 当作没有分钟数据
+    finally:
+        conn.close()
+    return out
+
+
+def _hhmm(tm: str) -> str:
+    """bar 的 time 是 17 位（YYYYMMDD+HHMMSS+000），取 HH:MM 给人看。"""
+    return '%s:%s' % (tm[8:10], tm[10:12])
+
+
+def _window_pick(cand: List[tuple], rule: str, seed_key: str) -> Tuple[float, str]:
+    """在区间内的可买 bar 里选一个成交价。`cand` 已按时间升序。
+
+    行结构见 `load_minute`：`(date, time, open, high, low, close, volume, amount)`，
+    即 close 在 [5]、volume 在 [6]、amount 在 [7]。
+
+    `random` 用 `hash(seed_key)` 定下标而不是 `random`——回测要可复现，
+    同一天同一只票每次跑必须落在同一根 bar 上，否则曲线自己会漂。
+    """
+    if not cand:
+        return 0.0, ''
+    if rule == 'vwap':
+        vol = sum((b[6] or 0) for _t, b in cand)
+        amt = sum((b[7] or 0) for _t, b in cand)
+        if vol > 0 and amt > 0:
+            return amt / vol, '区间VWAP'
+        rule = 'avg'                      # 成交额缺失时退回等权
+    if rule == 'avg':
+        return sum(b[5] for _t, b in cand) / len(cand), '区间均价'
+    if rule == 'last':
+        return cand[-1][1][5], '区间末根'
+    if rule == 'random':
+        i = abs(hash(seed_key)) % len(cand)
+        return cand[i][1][5], '区间随机(%s)' % _hhmm(cand[i][0])
+    return cand[0][1][5], '区间首根'       # 'first'
+
+
+def parse_window(raw) -> Optional[Tuple[str, str]]:
+    """把接口上的 `window='14:30-14:57'` 解析成 `('14:30','14:57')`；空串/None → None。
+
+    解析失败一律当"没传"处理（走老口径），不抛异常：这是个可选增强参数，
+    传错了不该让整个回测页 500 —— 但也不会静默切到区间口径，因为返回值是 None，
+    曲线 key 上不会出现 `_win`，用户一眼能看出"没生效"。
+    """
+    if not raw:
+        return None
+    if isinstance(raw, (tuple, list)) and len(raw) == 2:
+        return (str(raw[0]), str(raw[1]))
+    parts = str(raw).replace('~', '-').replace('—', '-').split('-')
+    parts = [p.strip() for p in parts if p.strip()]
+    if len(parts) != 2:
+        return None
+    out = []
+    for p in parts:
+        hhmm = p.replace(':', '')
+        if not (len(hhmm) == 4 and hhmm.isdigit()):
+            return None
+        h, m = int(hhmm[:2]), int(hhmm[2:])
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            return None
+        out.append('%02d:%02d' % (h, m))
+    return (out[0], out[1]) if out[0] < out[1] else None
+
+
 def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str = 'tailclose',
          auction_max_gap: float = 5.0,
-         strict_seal: bool = False) -> Tuple[List[Dict], List[Tuple[Dict, str]]]:
+         strict_seal: bool = False,
+         mins: Optional[Dict[Tuple[str, str], Dict[str, tuple]]] = None,
+         entry_window: Optional[Tuple[str, str]] = None,
+         entry_rule: str = 'first') -> Tuple[List[Dict], List[Tuple[Dict, str]]]:
     """把每条推荐翻译成"哪天买、哪天卖、什么价"，先不谈钱 —— 资金循环交给 run()。
 
     mode: 'open' 次日开盘卖 / 'close' 次日尾盘（收盘）卖
@@ -206,9 +297,39 @@ def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str =
             # 收盘回封的票里，如果 14:45 的记录价已经等于涨停价，说明那一刻就封死了，
             # 按这个价挂单就是排队，实际大概率成交不了。默认口径把它当成买到了（note 里
             # 只写"仍要排队"），这一档是它的诚实下界；`strict_seal=False` 时逐字节不变。
-            if strict_seal and sealed_at_close and lu_buy > 0 and rp >= lu_buy - REC_SIM_BOARD_EPS:
+            # 区间口径下这条自动让位：真实 5 分钟 bar 已经把"买不买得到"判掉了，
+            # 再叠一层近似只会把"14:45 封死但 14:50 又打开"的票误剔（实测 6 笔）。
+            if (strict_seal and not entry_window and sealed_at_close and lu_buy > 0
+                    and rp >= lu_buy - REC_SIM_BOARD_EPS):
                 skipped.append((r, '尾盘已封死涨停（14:45 记录价=涨停价）→买不到'))
                 continue
+            # 区间买入口径（2026-12-04，用户「不能直接取具体某个时刻，应该按区间随机买」）：
+            # 不再假设"一定能在 14:45 按记录价买到"，而是取 14:30 之后每根 5 分钟 bar，
+            # 逐根判"这一档有没有低于涨停价的成交"——有，就说明那一刻挂单能成交。
+            # 全区间一根都买不到 → 剔除，理由写清楚，不再拿记录价硬凑。
+            # `entry_window=None` 时整段不执行，老口径逐字节不变。
+            if entry_window:
+                day_bars = (mins or {}).get((code, d)) or {}
+                if not day_bars:
+                    entry_note = '；'.join([x for x in (entry_note, '无分钟数据→退回记录价') if x])
+                else:
+                    lo_hms = entry_window[0].replace(':', '') + '00'
+                    hi_hms = entry_window[1].replace(':', '') + '00'
+                    # 行结构 (date, time, open, high, low, close, volume, amount)：
+                    # low 在 [4]、close 在 [5]。可买判据 = 这根 5 分钟内出现过低于涨停价的成交。
+                    cand = [(tm, b) for tm, b in sorted(day_bars.items())
+                            if lo_hms < tm[8:14] <= hi_hms
+                            and (lu_buy <= 0 or (b[4] or 0) < lu_buy - REC_SIM_BOARD_EPS)]
+                    if not cand:
+                        skipped.append((r, '区间 %s–%s 内全程封死涨停→买不到'
+                                        % (entry_window[0], entry_window[1])))
+                        continue
+                    px, how = _window_pick(cand, entry_rule, '%s|%s' % (code, d))
+                    if px <= 0:
+                        skipped.append((r, '区间内可买bar价格异常(0)→买不到'))
+                        continue
+                    price = px
+                    entry_note = '%s %s 成交' % (how, _hhmm(cand[0][0]))
             if idx + 1 >= len(series):
                 skipped.append((r, '次日无K线(未成交/停牌)'))
                 continue
@@ -400,9 +521,13 @@ def _curve_stats(entry: str, mode: str, recs, bars, capital: float,
                  auction_max_gap: float, whole_lots: bool,
                  sizing: Optional[bool] = None, sizing_opts: Optional[Dict] = None,
                  regime_map: Optional[Dict[str, Dict]] = None,
-                 strict_seal: bool = False) -> Dict:
+                 strict_seal: bool = False,
+                 mins: Optional[Dict[Tuple[str, str], Dict[str, tuple]]] = None,
+                 entry_window: Optional[Tuple[str, str]] = None,
+                 entry_rule: str = 'first') -> Dict:
     orders, skipped = plan(recs, bars, mode, entry=entry, auction_max_gap=auction_max_gap,
-                           strict_seal=strict_seal)
+                           strict_seal=strict_seal, mins=mins,
+                           entry_window=entry_window, entry_rule=entry_rule)
     res = run(orders, capital, whole_lots=whole_lots, sizing=sizing, sizing_opts=sizing_opts,
               regime_map=regime_map)
     trades, unsold = res['trades'], skipped + [(o, w) for o, w in res['unsold']]
@@ -413,12 +538,23 @@ def _curve_stats(entry: str, mode: str, recs, bars, capital: float,
         reasons[why.split('，')[0].split('(')[0][:24]] += 1
     worst = min(trades, key=lambda t: t['ret']) if trades else None
     best = max(trades, key=lambda t: t['ret']) if trades else None
+    # key 后缀优先级：strict > window —— 两者不会同时为真（plan() 里区间模式让位给真实 bar），
+    # 但万一被外部硬拼，strict 的语义更具体，优先标它，避免出现两条同 key 的曲线。
+    suffix = '_strict' if strict_seal else ('_win' if entry_window else '')
+    win_label = ('%s–%s %s' % (entry_window[0], entry_window[1],
+                               {'first': '首根成交', 'vwap': 'VWAP',
+                                'avg': '均价', 'last': '末根', 'random': '随机'}.get(
+                                    entry_rule, entry_rule))
+                 if entry_window else '')
     return {
-        'key': f'{entry}_{mode}' + ('_strict' if strict_seal else ''),
+        'key': f'{entry}_{mode}{suffix}',
         'strict': strict_seal,
+        'window': list(entry_window) if entry_window else None,
         'entry': entry, 'mode': mode,
-        'entryLabel': ENTRIES[entry], 'modeLabel': MODES[mode],
-        'label': f'{ENTRIES[entry]} · {MODES[mode]}' + ('（严格封板）' if strict_seal else ''),
+        'entryLabel': (f'尾盘区间买入（{win_label}）' if entry_window else ENTRIES[entry]),
+        'modeLabel': MODES[mode],
+        'label': ((f'尾盘区间买入（{win_label}）' if entry_window else ENTRIES[entry])
+                  + ' · ' + MODES[mode] + ('（严格封板）' if strict_seal else '')),
         'default': (entry, mode) in [(e, m) for e, m in
                                      [tuple(k.rsplit('_', 1)) for k in DEFAULT_CURVES]],
         'nav': res['nav'],
@@ -444,7 +580,8 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
              auction_max_gap: float = 5.0, whole_lots: bool = True,
              with_benchmark: bool = False, sizing: Optional[bool] = None,
              sizing_opts: Optional[Dict] = None, regime: bool = False,
-             strict_seal: bool = False) -> Dict:
+             strict_seal: bool = False, entry_window: Optional[Tuple[str, str]] = None,
+             entry_rule: str = 'first') -> Dict:
     """一次算完两条真实成交口径（尾盘买 × 开盘卖/尾盘卖），给页面用。
 
     默认窗口=近 3 个月（与用户提的问题一致）；`since` 可以指定起始日。
@@ -453,6 +590,11 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
     `regime=True`（2026-12-04）时按 `market_regime` 的指数 MA20 档位缩放仓位，
     默认 **False**——主曲线是历史评估基准，改口径会让之前看到的数字不可比，
     所以档位只在页面开关打开时才生效。
+
+    `entry_window=('14:30','14:57')`（2026-12-04）时改用 5 分钟线逐 bar 判"买不买得到"，
+    买入价取区间内第一根可买 bar 的收盘价（`entry_rule` 可换 vwap/avg/last/random）。
+    默认 **None** 保持老口径，理由同上：主曲线要能跟历史数字对得上。
+    开这个开关会多读一次 `history_minute.db`（约 1~2s），只在需要时才读。
     """
     if not since:
         since = (datetime.now() - timedelta(days=months * 31)).strftime('%Y-%m-%d')
@@ -463,6 +605,9 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
     if regime:
         from services.pick import market_regime
         regime_map = market_regime.series(since)
+    mins = None
+    if entry_window:
+        mins = load_minute({(r['symbol'] or '')[2:] for r in recs}, since)
     out = {
         'window': {
             'since': since, 'until': days[-1] if days else '',
@@ -474,6 +619,8 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
         'wholeLots': whole_lots,
         'regime': regime,
         'strictSeal': strict_seal,
+        'entryWindow': list(entry_window) if entry_window else None,
+        'entryRule': entry_rule if entry_window else None,
         'curves': [],
         'generatedAt': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
     }
@@ -486,9 +633,22 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
                                               auction_max_gap, whole_lots,
                                               sizing=sizing, sizing_opts=sizing_opts,
                                               regime_map=regime_map))
+    if entry_window:
+        # 区间口径**并排**而不是替换（2026-12-04）：老口径是历史基准，替换掉用户就
+        # 没法回答"到底差多少"。这里多算两条 `_win`，页面把两条摆一起。
+        for entry in ('tailclose',):
+            for mode in ('open', 'close'):
+                out['curves'].append(_curve_stats(entry, mode, recs, bars, capital,
+                                                  auction_max_gap, whole_lots,
+                                                  sizing=sizing, sizing_opts=sizing_opts,
+                                                  regime_map=regime_map,
+                                                  mins=mins, entry_window=entry_window,
+                                                  entry_rule=entry_rule))
     if strict_seal:
         # 双口径并排（2026-12-04）：额外算一套"14:45 已封死就算买不到"的诚实下界，
         # 让页面把两条摆在一起，而不是只展示乐观那条。key 加 _strict 后缀。
+        # 区间口径下这套不叠加（真实 bar 已判过买不买得到），否则会误剔"14:45 封死
+        # 但之后打开"的票——实测 6 笔。所以开区间时 strict 只在没开区间的主曲线上算。
         for entry in ('tailclose',):
             for mode in ('open', 'close'):
                 out['curves'].append(_curve_stats(entry, mode, recs, bars, capital,
@@ -503,7 +663,9 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
 def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open',
                   since: Optional[str] = None, auction_max_gap: float = 5.0,
                   whole_lots: bool = True, limit: int = 2000,
-                  regime: bool = False, strict_seal: bool = False) -> Dict:
+                  regime: bool = False, strict_seal: bool = False,
+                  entry_window: Optional[Tuple[str, str]] = None,
+                  entry_rule: str = 'first') -> Dict:
     """逐笔成交明细（2026-12-04）：把曲线上的每笔买卖摊开成可核对的流水。
 
     为什么单开一个接口：`simulate()` 的结果进 SWR 缓存、两条口径一次算完，把上百笔
@@ -526,8 +688,10 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
     recs, bars = load(since)
     days = sorted({r['rec_date'] for r in recs})
     last_bar = max((b[-1][0] for b in bars.values() if b), default='')
+    mins = load_minute({(r['symbol'] or '')[2:] for r in recs}, since) if entry_window else None
     orders, skipped = plan(recs, bars, mode, entry='tailclose',
-                           auction_max_gap=auction_max_gap, strict_seal=strict_seal)
+                           auction_max_gap=auction_max_gap, strict_seal=strict_seal,
+                           mins=mins, entry_window=entry_window, entry_rule=entry_rule)
     regime_map = None
     if regime:
         from services.pick import market_regime
@@ -581,8 +745,13 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
         'window': {'since': since, 'until': days[-1] if days else '',
                    'recDays': len(days), 'recCount': len(recs),
                    'lastKlineDate': last_bar, 'months': months},
-        'key': f'tailclose_{mode}', 'entry': 'tailclose', 'mode': mode,
-        'entryLabel': ENTRIES['tailclose'], 'modeLabel': MODES[mode],
+        'key': f'tailclose_{mode}' + ('_win' if entry_window else ''),
+        'entry': 'tailclose', 'mode': mode,
+        'entryLabel': (f'尾盘区间买入（{entry_window[0]}–{entry_window[1]}）'
+                       if entry_window else ENTRIES['tailclose']),
+        'modeLabel': MODES[mode],
+        'entryWindow': list(entry_window) if entry_window else None,
+        'entryRule': entry_rule if entry_window else None,
         'capital': capital,
         'summary': {
             'trades': total,

@@ -83,7 +83,8 @@ async def get_recommend_review_api(days: int = 30):
 @router.get("/api/recommend-sim", tags=["推荐记录"])
 async def get_recommend_sim_api(months: int = 3, capital: float = 100000,
                                 gap: float = 5.0, lots: bool = True, bench: bool = False,
-                                regime: bool = False, strict: bool = True):
+                                regime: bool = False, strict: bool = True,
+                                window: str = '', rule: str = 'first'):
     """历史推荐的钱曲线（2026-10-18，复盘 → 回测曲线子页用）。
 
     两条真实成交口径（尾盘买 × 次日开盘卖/尾盘卖）一次算完，实现只在 `services/pick/rec_sim.py` 一份 ——
@@ -96,16 +97,23 @@ async def get_recommend_sim_api(months: int = 3, capital: float = 100000,
     `daily`（每日监控点）**每次都重读**：它是 16:20/16:25 定时任务往里追加的时间序列，
     跟着缓存走就会出"曲线命中缓存 → 监控点停在 30 分钟前"的假象
     （今天就是这样：点已经落库了，页面还是空的）。
+
+    `window`（2026-12-04）：传 `'14:30-14:57'` 就切到区间买入口径（读 5 分钟线逐 bar
+    判"买不买得到"），不传/空串走老的 14:45 单点口径。区间口径的 key 带 `_win` 后缀，
+    与老曲线并存，页面能并排对比；它不进缓存白名单以外的东西（参数只有两个字符串）。
     """
     import time as _t
-    key = (months, capital, gap, lots, bench, bool(regime), bool(strict))
     from services.pick import rec_sim
+    win = rec_sim.parse_window(window)
+    key = (months, capital, gap, lots, bench, bool(regime), bool(strict),
+           win, rule if win else '')
 
     def _compute():
         return rec_sim.simulate(months=months, capital=capital,
                                 auction_max_gap=gap, whole_lots=lots,
                                 with_benchmark=bench, regime=bool(regime),
-                                strict_seal=bool(strict))
+                                strict_seal=bool(strict),
+                                entry_window=win, entry_rule=rule)
 
     try:
         # 2026-11-23（后续计划 §1 第 12 条）：cold 分支原来在事件循环里同步跑
@@ -115,7 +123,8 @@ async def get_recommend_sim_api(months: int = 3, capital: float = 100000,
             _REC_SIM_CACHE, key, lambda: asyncio.to_thread(_compute),
             ttl=_REC_SIM_TTL, stale_max=_SWR_STALE_MAX,
             label='rec-sim', gap=120, max_keys=12,
-            cacheable=rec_params_cacheable(months, capital, gap, lots, bench, regime, strict))
+            cacheable=rec_params_cacheable(months, capital, gap, lots, bench, regime, strict,
+                                           win, rule if win else ''))
     except Exception as error:
         raise HTTPException(status_code=500, detail=f"回测曲线计算失败: {str(error)}")
     data = dict(raw)                       # 浅拷贝：别把 daily 写回缓存里那份
@@ -131,7 +140,8 @@ async def get_recommend_sim_api(months: int = 3, capital: float = 100000,
 async def get_recommend_sim_trades_api(months: int = 3, capital: float = 100000,
                                        gap: float = 5.0, lots: bool = True,
                                        mode: str = 'open', limit: int = 2000,
-                                       regime: bool = False, strict: bool = False):
+                                       regime: bool = False, strict: bool = False,
+                                       window: str = '', rule: str = 'first'):
     """回测曲线的逐笔成交明细（2026-12-04，用户"只有曲线没有买卖记录，无法信服"）。
 
     与 `/api/recommend-sim` 共用 `services/pick/rec_sim.py` 的 `plan()/run()`，
@@ -139,6 +149,8 @@ async def get_recommend_sim_trades_api(months: int = 3, capital: float = 100000,
     它是按需展开的一次性查询（约 0.2s），缓存反而会让"曲线已更新、明细还是旧的"。
 
     `mode` 只收 `open`/`close`；`limit` 夹在 1~5000，超出截断并由 `truncated` 标记。
+    `window` 与曲线接口同义（`'14:30-14:57'` 切区间口径），明细的 note 里会写清
+    "区间首根 14:35 成交"这种成交时刻，方便逐笔核对到底买在哪一根。
     """
     from services.pick import rec_sim
     if mode not in ('open', 'close'):
@@ -146,11 +158,12 @@ async def get_recommend_sim_trades_api(months: int = 3, capital: float = 100000,
     if not 1 <= months <= 60:
         raise HTTPException(status_code=400, detail="months 需在 1~60 之间")
     _limit = max(1, min(int(limit), 5000))
+    win = rec_sim.parse_window(window)
     try:
         data = await asyncio.to_thread(
             rec_sim.trades_detail, months=months, capital=capital, mode=mode,
             auction_max_gap=gap, whole_lots=lots, limit=_limit, regime=bool(regime),
-            strict_seal=bool(strict))
+            strict_seal=bool(strict), entry_window=win, entry_rule=rule)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
     except Exception as error:

@@ -78,11 +78,13 @@ CALLS = {'sim': [], 'batch': [], 'excess': []}
 
 
 def _stub_sim(months=3, capital=100000.0, auction_max_gap=5.0, whole_lots=True,
-              with_benchmark=False, regime=False, strict_seal=False):
-    # regime（2026-12-04 行情档位）、strict_seal（同日双口径并排）都要跟上，
-    # 否则路由一调用就 TypeError——这两个开关都是页面真会发的参数。
+              with_benchmark=False, regime=False, strict_seal=False,
+              entry_window=None, entry_rule='first'):
+    # regime（2026-12-04 行情档位）、strict_seal（同日双口径并排）、entry_window/entry_rule
+    # （同日区间买入）都要跟上，否则路由一调用就 TypeError——这些都是页面真会发的参数。
     CALLS['sim'].append((months, capital, auction_max_gap, whole_lots,
-                         with_benchmark, bool(regime), bool(strict_seal)))
+                         with_benchmark, bool(regime), bool(strict_seal),
+                         tuple(entry_window) if entry_window else None, entry_rule))
     return {'curve': {'months': months}, 'benchmark': {'available': False}}
 
 

@@ -70,10 +70,29 @@
           <button class="bt-regime" :class="{ on: regime }" @click="toggleRegime()">
             按行情调仓：{{ regime ? '开' : '关' }}
           </button>
+          <!-- 区间买入（2026-12-04）：用户「不能取具体某一时刻，应该按区间随机买」。
+               打开后改读 5 分钟线，逐根判"这一档到底买不买得到"，不再是 14:45 单点假设。 -->
+          <button class="bt-regime" :class="{ on: useWindow }" @click="toggleWindow()">
+            尾盘区间买入：{{ useWindow ? '开' : '关' }}
+          </button>
           <span class="bt-regime-tip">
             强势 ×1.25、中性 ×1.0、弱势 ×0.6（总敞口同时收到 60%）；档位用<b>前一交易日</b>收盘与
             MA20 判定，不含未来信息。默认关，开关只影响这张表与曲线，不改线上参数。
           </span>
+        </div>
+        <div v-if="useWindow" class="bt-note">
+          买入口径已切到<b>区间成交</b>：下单时刻 14:30，取 14:30–14:57 内的 5 分钟线，
+          逐根判「这根 bar 里有没有低于涨停价的成交」——有才买得到，成交价取第一根可买 bar 的收盘价；
+          整个区间都封死的票直接剔除。这取代了 14:45 单点价的乐观假设。
+        </div>
+        <!-- 区间口径的结论（2026-12-04）：这是本轮最重要的一个数——把"买不到"扣掉之后，
+             能买的那部分本身就是亏的。不摆出来，用户会以为曲线是正的就能照着做。 -->
+        <div v-if="windowGap" class="bt-alert">
+          <b>区间口径对照</b>：老口径 {{ windowGap.oldTrades }} 笔、收益
+          {{ windowGap.oldRet }}%；改成区间真实成交后只剩 <b>{{ windowGap.winTrades }} 笔</b>、
+          收益 <b>{{ windowGap.winRet }}%</b>。被剔掉的 <b>{{ windowGap.dropped }} 笔</b>
+          是「14:30–14:57 全程封死涨停、根本排不到」的票——而它们正是老口径全部正收益的来源。
+          两者差 <b>{{ windowGap.diff }}pp</b>。结论：<b>买点怎么选都救不回来，问题在选股。</b>
         </div>
         <div v-if="regime && regimeInfo" class="bt-note">
           档位分布：强势 {{ regimeInfo.days.strong }} 天 / 中性 {{ regimeInfo.days.neutral }} 天 /
@@ -715,6 +734,35 @@
     loadTrades(tdMode.value)
   }
 
+  // 区间买入（2026-12-04）：用户「不能直接取具体某个时刻，而是应该按区间随机买」。
+  // 打开后后端多算两条 `_win` 曲线（并排、不替换老口径），买不买得到由 5 分钟 bar
+  // 逐根判定，不再靠 14:45 记录价猜。默认关 —— 老口径是历史基准。
+  const useWindow = ref(false)
+  const winCurve = computed(
+    () => curves.value.find(c => c.key === 'tailclose_open_win') || null
+  )
+  // 区间口径 vs 老口径的差距：核心结论就是"能买的票本身是亏的"，
+  // 这个数字必须直接摆出来，不能只藏在曲线里让人自己比对。
+  const windowGap = computed(() => {
+    if (!useWindow.value) return null
+    const old = curves.value.find(c => c.key === 'tailclose_open')
+    const win = winCurve.value
+    if (!old || !win) return null
+    return {
+      oldTrades: old.trades,
+      winTrades: win.trades,
+      dropped: (old.trades || 0) - (win.trades || 0),
+      oldRet: pct(old.retPct),
+      winRet: pct(win.retPct),
+      diff: Math.abs((old.retPct || 0) - (win.retPct || 0)).toFixed(2),
+    }
+  })
+  function toggleWindow() {
+    useWindow.value = !useWindow.value
+    loadSim(!!bench.value, true)
+    loadTrades(tdMode.value)
+  }
+
   // 逐笔成交明细（2026-12-04）：用户"只有曲线没有买卖记录，无法信服"。
   // 独立接口按需算（约 0.2s、不进 SWR 缓存，避免"曲线已更新、明细还是旧的"），
   // 但首屏自动拉一次，默认就展开——藏在折叠里等于没给。
@@ -744,7 +792,8 @@
     try {
       const d = await apiFetch(
         `/api/recommend-sim-trades?months=${months.value}&mode=${mode}&capital=${capital}` +
-          `&regime=${regime.value ? 1 : 0}&strict=${tdStrict.value ? 1 : 0}`
+          `&regime=${regime.value ? 1 : 0}&strict=${tdStrict.value ? 1 : 0}` +
+          `&window=${useWindow.value ? '14:30-14:57' : ''}`
       )
       td.value = d.data
       tdLimit.value = 15
@@ -789,7 +838,9 @@
   // 2026-12-04：再加两条"严格封板"虚线——14:45 记录价已等于涨停价的票视为买不到，
   // 与乐观口径并排，差距就是"买不到的票贡献了多少"。四条一起默认显示，不让人只看好看的那条。
   const PRIOR_SHOWN = ['tailclose_open', 'tailclose_close',
-    'tailclose_open_strict', 'tailclose_close_strict']
+    'tailclose_open_strict', 'tailclose_close_strict',
+    // 2026-12-04 区间口径：只在开关打开时后端才会返回这两条，filter 会自动跳过不存在的
+    'tailclose_open_win', 'tailclose_close_win']
   const head = computed(() => byKey('tailclose_open')) // 主卡＝唯一可执行的买入口径
   const bench = computed(() =>
     data.value && data.value.benchmark && data.value.benchmark.available ? data.value.benchmark : null
@@ -859,7 +910,9 @@
   const hueOf = c => HUE[c.mode] || 'var(--text-tertiary)'
   // 严格封板口径（2026-12-04）一律画虚线：同一卖法同色，靠线型区分"乐观/严格"，
   // 这样图例里 4 条线是两组对照，而不是四种不相干的颜色。
-  const dashOf = c => (c.strict ? '5 3' : DASH[c.entry])
+  // 线型表达"口径"：区间口径点划线、严格口径虚线、主口径实线。
+  // 区间口径优先判（它的 window 字段非空），否则 strict 那条也会命中。
+  const dashOf = c => (c.window ? '7 2 2 2' : c.strict ? '5 3' : DASH[c.entry])
   const lineStyle = c => (c.strict ? 'dashed' : linestyleOf(c))
   const short = c =>
     (c.sideLabel
@@ -1018,7 +1071,8 @@
     error.value = ''
     try {
       const d = await apiFetch(
-        `/api/recommend-sim?months=${months.value}&bench=${withBench ? 1 : 0}&regime=${regime.value ? 1 : 0}&strict=1`
+        `/api/recommend-sim?months=${months.value}&bench=${withBench ? 1 : 0}&regime=${regime.value ? 1 : 0}&strict=1` +
+          `&window=${useWindow.value ? '14:30-14:57' : ''}`
       )
       data.value = d.data
       // 拆批次曲线（上午档/下午档，快照 10-19 起）并进同一组图例；失败不影响主曲线

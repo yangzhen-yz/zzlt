@@ -606,7 +606,7 @@ _REC_SIM_TTL = 1800                # 秒：底层一天才变一次（14:45 推�
 
 
 def rec_params_cacheable(months, capital=None, gap=None, lots=None, bench=None,
-                         regime=None, strict=None) -> bool:
+                         regime=None, strict=None, window=None, rule=None) -> bool:
     """回测三接口的参数是否落在"前端真会发"的白名单里（2026-11-07 修④）。
 
     为什么要有这个判定：`/api/recommend-sim`、`/api/recommend-sim-batch`、
@@ -638,6 +638,16 @@ def rec_params_cacheable(months, capital=None, gap=None, lots=None, bench=None,
     if strict is not None:
         # 严格封板口径同样只有开/关（2026-12-04 双口径并排），两档都允许入表
         ok = ok and isinstance(strict, bool)
+    if window is not None:
+        # 区间买入（2026-12-04）：None=老口径，('HH:MM','HH:MM')=区间口径。
+        # 键空间只有"开/关 × 两个固定端点"，前端只会发 cfg 里那一个窗口，
+        # 所以只放行 None 与 REC_SIM_ENTRY_WINDOW 两种值，别的组合现算不入表。
+        from app.cfg_recommend import REC_SIM_ENTRY_WINDOW
+        ok = ok and (window is None or tuple(window) == tuple(REC_SIM_ENTRY_WINDOW))
+    if rule is not None:
+        # 成交规则只放行 REC_SIM_ENTRY_RULE 那一个（默认 first），换规则要改 cfg
+        from app.cfg_recommend import REC_SIM_ENTRY_RULE
+        ok = ok and (rule in ('', REC_SIM_ENTRY_RULE))
     return ok
 
 

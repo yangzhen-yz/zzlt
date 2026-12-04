@@ -84,8 +84,11 @@ fi
 # 但 v1 想守的不变量（每个被删的产物都要在同一次提交里有同 stem 的新产物）其实满足。
 # v2 去掉 hash 比 stem：**被删的 stem 必须全部出现在新增里**；新增里多出来的 stem
 # （新 Tab 的 chunk）放行。这比计数更严——v1 允许"删 TabTrend 增 TabQuote"凑数，v2 不允许。
+# 2026-12-05 补：hash 字符集要含 `-`。vite 这次给回测页 CSS 产出 `TabBacktest-CDc5C--B.css`
+# （8 位 hash 里带两个连字符），原 `[A-Za-z0-9_]{6,}` 匹配不到，stem 没被剥掉，
+# 于是"删 TabBacktest-DwZXQNc8.css / 增 TabBacktest-CDc5C--B.css"被误判成缺配对而阻断提交。
 if enabled artifacts; then
-    _stems() { sed -E 's/-[A-Za-z0-9_]{6,}\.(js|css)$/.\1/' | sort -u; }
+    _stems() { sed -E 's/-[A-Za-z0-9_-]{6,}\.(js|css)$/.\1/' | sort -u; }
     a_stems=$(git diff --cached --name-only --diff-filter=A -- server/static/assets 2>/dev/null | _stems)
     d_stems=$(git diff --cached --name-only --diff-filter=D -- server/static/assets 2>/dev/null | _stems)
     if [ -n "$a_stems" ] || [ -n "$d_stems" ]; then
