@@ -449,6 +449,102 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
     return out
 
 
+def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open',
+                  since: Optional[str] = None, auction_max_gap: float = 5.0,
+                  whole_lots: bool = True, limit: int = 2000) -> Dict:
+    """逐笔成交明细（2026-12-04）：把曲线上的每笔买卖摊开成可核对的流水。
+
+    为什么单开一个接口：`simulate()` 的结果进 SWR 缓存、两条口径一次算完，把上百笔
+    明细一起塞进去会让缓存体积翻倍，而绝大多数时候没人展开看。这里按需算一次
+    （同一个 `plan()`/`run()` 引擎，绝不另写一套撮合，否则页面和曲线会分叉）。
+
+    返回三块：
+      · `rows`    —— 每笔：买/卖日期、代码、名称、买入价、卖出价、股数、成本、回款、收益率、备注；
+      · `skipped` —— 计划里被剔除的票及原因（一字封死买不到、现金不足一手等），
+                     只列不算，缺了它"为什么少了某只票"就无从核对；
+      · `byDay`   —— 按卖出日聚合的已实现盈亏，用来和净值曲线逐日对账。
+
+    `mode` 只接受 `open`/`close`（页面两条口径），`entry` 固定 `tailclose`——
+    `paiban` 是离线反事实口径，不进页面。
+    """
+    if mode not in ('open', 'close'):
+        raise ValueError("mode must be 'open' or 'close'")
+    if not since:
+        since = (datetime.now() - timedelta(days=months * 31)).strftime('%Y-%m-%d')
+    recs, bars = load(since)
+    days = sorted({r['rec_date'] for r in recs})
+    last_bar = max((b[-1][0] for b in bars.values() if b), default='')
+    orders, skipped = plan(recs, bars, mode, entry='tailclose',
+                           auction_max_gap=auction_max_gap)
+    res = run(orders, capital, whole_lots=whole_lots)
+    trades = res['trades']
+
+    rows = []
+    # 逐笔盈亏先按**未舍入**的原始值累加，最后统一 round：若先把每笔 pnl 舍到分再加总，
+    # 108 笔能漂 0.05 元，期末−期初就和逐笔合计对不上，用户一核就以为账有鬼（2026-12-04 自测抓到）。
+    raw_pnl = 0.0
+    raw_by_day = defaultdict(lambda: {'trades': 0, 'pnl': 0.0})
+    for t in trades:
+        cost = t['cost']
+        pnl = t['proceeds'] - cost
+        raw_pnl += pnl
+        a = raw_by_day[t['sell_date']]
+        a['trades'] += 1
+        a['pnl'] += pnl
+        rows.append({
+            'symbol': t['symbol'], 'name': t['name'], 'score': t.get('score'),
+            'recDate': t['rec_date'], 'buyDate': t['buy_date'], 'sellDate': t['sell_date'],
+            # 价格不截位：前复权价常有 4~5 位小数，截到 3 位后「股数×价」复算会差近 1 元
+            # （sh603999 实拍：3000 股 × 0.00027 = 0.81 元），展示层再决定显示几位。
+            'buyPrice': t['entry_price'], 'sellPrice': t['exit_price'],
+            'shares': t['shares'], 'cost': cost, 'proceeds': t['proceeds'],
+            'pnl': pnl, 'ret': round(t['ret'], 2),
+            'note': t.get('note') or '',
+        })
+    rows.sort(key=lambda r: (r['buyDate'], r['symbol']))
+
+    # 被剔除的票：`plan()` 的 skipped 是 (推荐行, 原因)，`run()` 的 unsold 是 (推荐行, 原因)
+    # （现金不足一手、总敞口已满这类只有撮合阶段才知道），两边都要列。
+    skipped_rows = []
+    for r, why in list(skipped) + [(o, w) for o, w in res['unsold']]:
+        skipped_rows.append({
+            'symbol': r.get('symbol'), 'name': r.get('name'),
+            'recDate': r.get('rec_date'), 'reason': why,
+        })
+
+    by_day = [{'date': d, 'trades': v['trades'], 'pnl': v['pnl']}
+              for d, v in sorted(raw_by_day.items())]
+
+    rets = [r['ret'] for r in rows]
+    cost_sum = sum(r['cost'] for r in rows)
+    total = len(rows)
+    return {
+        'window': {'since': since, 'until': days[-1] if days else '',
+                   'recDays': len(days), 'recCount': len(recs),
+                   'lastKlineDate': last_bar, 'months': months},
+        'key': f'tailclose_{mode}', 'entry': 'tailclose', 'mode': mode,
+        'entryLabel': ENTRIES['tailclose'], 'modeLabel': MODES[mode],
+        'capital': capital,
+        'summary': {
+            'trades': total,
+            'skipped': len(skipped_rows),
+            'end': round(res['end'], 2),
+            'retPct': round((res['end'] / capital - 1) * 100, 2),
+            'mdd': res['mdd'],
+            'winRate': round(sum(1 for v in rets if v > 0) / total * 100, 1) if total else None,
+            'avgEqual': round(sum(rets) / total, 2) if total else None,
+            'avgWeighted': round(sum(r['pnl'] for r in rows) / cost_sum * 100, 2) if cost_sum else None,
+            'pnlTotal': round(raw_pnl, 2),
+        },
+        'rows': rows[:limit],
+        'truncated': total > limit,
+        'totalRows': total,
+        'skipped': skipped_rows,
+        'byDay': by_day,
+        'generatedAt': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+    }
+
+
 def open_hold_excess(months: int = 6, since: Optional[str] = None,
                      hold_days: Tuple[int, ...] = (1, 3, 5, 10),
                      slippage_bps: int = 10) -> Dict:

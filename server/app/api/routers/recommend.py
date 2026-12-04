@@ -125,6 +125,35 @@ async def get_recommend_sim_api(months: int = 3, capital: float = 100000,
     return {'success': True, 'data': data, 'cached': state != 'cold', 'stale': state == 'stale'}
 
 
+@router.get("/api/recommend-sim-trades", tags=["推荐记录"])
+async def get_recommend_sim_trades_api(months: int = 3, capital: float = 100000,
+                                       gap: float = 5.0, lots: bool = True,
+                                       mode: str = 'open', limit: int = 2000):
+    """回测曲线的逐笔成交明细（2026-12-04，用户"只有曲线没有买卖记录，无法信服"）。
+
+    与 `/api/recommend-sim` 共用 `services/pick/rec_sim.py` 的 `plan()/run()`，
+    绝不另写一套撮合：曲线和明细必须是同一笔账。这里**不进 SWR 缓存**——
+    它是按需展开的一次性查询（约 0.2s），缓存反而会让"曲线已更新、明细还是旧的"。
+
+    `mode` 只收 `open`/`close`；`limit` 夹在 1~5000，超出截断并由 `truncated` 标记。
+    """
+    from services.pick import rec_sim
+    if mode not in ('open', 'close'):
+        raise HTTPException(status_code=400, detail="mode 只能是 open 或 close")
+    if not 1 <= months <= 60:
+        raise HTTPException(status_code=400, detail="months 需在 1~60 之间")
+    _limit = max(1, min(int(limit), 5000))
+    try:
+        data = await asyncio.to_thread(
+            rec_sim.trades_detail, months=months, capital=capital, mode=mode,
+            auction_max_gap=gap, whole_lots=lots, limit=_limit)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=f"成交明细计算失败: {str(error)}")
+    return {'success': True, 'data': data}
+
+
 @router.get("/api/recommend-batches", tags=["推荐记录"])
 async def recommend_batches_api(date: str = ''):
     """当日各批次推荐回看（2026-10-21，2026-11-16 改主数据源）。
