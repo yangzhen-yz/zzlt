@@ -54,6 +54,26 @@
             </button>
           </div>
         </header>
+        <!-- 行情档位开关（2026-12-04）：用户问"仓位怎么不看行情"。默认关＝历史评估基准不变，
+             打开后才按指数 MA20 三档缩放仓位，曲线与逐笔明细一起重算。 -->
+        <div class="bt-regime-row">
+          <button class="bt-regime" :class="{ on: regime }" @click="toggleRegime()">
+            按行情调仓：{{ regime ? '开' : '关' }}
+          </button>
+          <span class="bt-regime-tip">
+            强势 ×1.25、中性 ×1.0、弱势 ×0.6（总敞口同时收到 60%）；档位用<b>前一交易日</b>收盘与
+            MA20 判定，不含未来信息。默认关，开关只影响这张表与曲线，不改线上参数。
+          </span>
+        </div>
+        <div v-if="regime && regimeInfo" class="bt-note">
+          档位分布：强势 {{ regimeInfo.days.strong }} 天 / 中性 {{ regimeInfo.days.neutral }} 天 /
+          弱势 {{ regimeInfo.days.weak }} 天；最近一档
+          <b>{{ regimeInfo.last ? regimeInfo.last.label : '—' }}</b>
+          <template v-if="regimeInfo.last">
+            （上证 {{ regimeInfo.last.close }} vs MA20 {{ regimeInfo.last.ma20 }}，斜率
+            {{ regimeInfo.last.slope > 0 ? '+' : '' }}{{ regimeInfo.last.slope }}）
+          </template>
+        </div>
         <div v-if="batchNote" class="bt-note">{{ batchNote }}</div>
 
         <svg
@@ -249,6 +269,7 @@
                 <th class="bt-name">卖出日</th>
                 <th class="bt-name">代码</th>
                 <th class="bt-name">名称</th>
+                <th v-if="regime" class="bt-name">档位</th>
                 <th>买价</th>
                 <th>卖价</th>
                 <th>股数</th>
@@ -264,6 +285,7 @@
                 <td class="bt-name">{{ (r.sellDate || '').slice(5) }}</td>
                 <td class="bt-name bt-code">{{ r.symbol }}</td>
                 <td class="bt-name">{{ r.name }}</td>
+                <td v-if="regime" class="bt-name">{{ r.regime || '—' }}</td>
                 <td>{{ r.buyPrice.toFixed(2) }}</td>
                 <td>{{ r.sellPrice.toFixed(2) }}</td>
                 <td>{{ r.shares }}</td>
@@ -644,6 +666,16 @@
   const labError = ref('')
   const benchLoading = ref(false) // 同期等权背景单独要 2~3 秒，先出曲线再后台补它
 
+  // 行情档位开关（2026-12-04）：默认关 —— 主曲线是历史评估基准，口径一改，
+  // 之前看到的 6.77% 就不可比了。打开后曲线与逐笔明细一起按档位重算。
+  const regime = ref(false)
+  const regimeInfo = computed(() => (data.value && data.value.regimeInfo) || null)
+  function toggleRegime() {
+    regime.value = !regime.value
+    loadSim(!!bench.value, true)
+    loadTrades(tdMode.value)
+  }
+
   // 逐笔成交明细（2026-12-04）：用户"只有曲线没有买卖记录，无法信服"。
   // 独立接口按需算（约 0.2s、不进 SWR 缓存，避免"曲线已更新、明细还是旧的"），
   // 但首屏自动拉一次，默认就展开——藏在折叠里等于没给。
@@ -671,7 +703,7 @@
     tdError.value = ''
     try {
       const d = await apiFetch(
-        `/api/recommend-sim-trades?months=${months.value}&mode=${mode}&capital=${capital}`
+        `/api/recommend-sim-trades?months=${months.value}&mode=${mode}&capital=${capital}&regime=${regime.value ? 1 : 0}`
       )
       td.value = d.data
       tdLimit.value = 15
@@ -932,7 +964,9 @@
     loading.value = withBench ? false : true
     error.value = ''
     try {
-      const d = await apiFetch(`/api/recommend-sim?months=${months.value}&bench=${withBench ? 1 : 0}`)
+      const d = await apiFetch(
+        `/api/recommend-sim?months=${months.value}&bench=${withBench ? 1 : 0}&regime=${regime.value ? 1 : 0}`
+      )
       data.value = d.data
       // 拆批次曲线（上午档/下午档，快照 10-19 起）并进同一组图例；失败不影响主曲线
       try {
@@ -1389,6 +1423,31 @@
     text-align: left;
   }
   /* 逐笔成交明细（2026-12-04）：表格宽，手机上允许横向滑动，别把整页撑破 */
+  .bt-regime-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    margin-top: 6px;
+  }
+  .bt-regime {
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .bt-regime.on {
+    border-color: var(--accent-warning);
+    color: var(--accent-warning);
+  }
+  .bt-regime-tip {
+    font-size: 10px;
+    color: var(--text-tertiary);
+    line-height: 1.5;
+  }
   .bt-td-tabs {
     display: flex;
     gap: 6px;
