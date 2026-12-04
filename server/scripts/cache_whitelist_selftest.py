@@ -78,8 +78,9 @@ CALLS = {'sim': [], 'batch': [], 'excess': []}
 
 
 def _stub_sim(months=3, capital=100000.0, auction_max_gap=5.0, whole_lots=True,
-              with_benchmark=False):
-    CALLS['sim'].append((months, capital, auction_max_gap, whole_lots, with_benchmark))
+              with_benchmark=False, regime=False):
+    # regime（2026-12-04）：接口新增了行情档位开关，桩要跟上，否则路由一调用就 TypeError
+    CALLS['sim'].append((months, capital, auction_max_gap, whole_lots, with_benchmark, bool(regime)))
     return {'curve': {'months': months}, 'benchmark': {'available': False}}
 
 

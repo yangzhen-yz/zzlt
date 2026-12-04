@@ -82,7 +82,8 @@ async def get_recommend_review_api(days: int = 30):
 
 @router.get("/api/recommend-sim", tags=["推荐记录"])
 async def get_recommend_sim_api(months: int = 3, capital: float = 100000,
-                                gap: float = 5.0, lots: bool = True, bench: bool = False):
+                                gap: float = 5.0, lots: bool = True, bench: bool = False,
+                                regime: bool = False):
     """历史推荐的钱曲线（2026-10-18，复盘 → 回测曲线子页用）。
 
     两条真实成交口径（尾盘买 × 次日开盘卖/尾盘卖）一次算完，实现只在 `services/pick/rec_sim.py` 一份 ——
@@ -97,13 +98,13 @@ async def get_recommend_sim_api(months: int = 3, capital: float = 100000,
     （今天就是这样：点已经落库了，页面还是空的）。
     """
     import time as _t
-    key = (months, capital, gap, lots, bench)
+    key = (months, capital, gap, lots, bench, bool(regime))
     from services.pick import rec_sim
 
     def _compute():
         return rec_sim.simulate(months=months, capital=capital,
                                 auction_max_gap=gap, whole_lots=lots,
-                                with_benchmark=bench)
+                                with_benchmark=bench, regime=bool(regime))
 
     try:
         # 2026-11-23（后续计划 §1 第 12 条）：cold 分支原来在事件循环里同步跑
@@ -113,7 +114,7 @@ async def get_recommend_sim_api(months: int = 3, capital: float = 100000,
             _REC_SIM_CACHE, key, lambda: asyncio.to_thread(_compute),
             ttl=_REC_SIM_TTL, stale_max=_SWR_STALE_MAX,
             label='rec-sim', gap=120, max_keys=12,
-            cacheable=rec_params_cacheable(months, capital, gap, lots, bench))
+            cacheable=rec_params_cacheable(months, capital, gap, lots, bench, regime))
     except Exception as error:
         raise HTTPException(status_code=500, detail=f"回测曲线计算失败: {str(error)}")
     data = dict(raw)                       # 浅拷贝：别把 daily 写回缓存里那份
@@ -128,7 +129,8 @@ async def get_recommend_sim_api(months: int = 3, capital: float = 100000,
 @router.get("/api/recommend-sim-trades", tags=["推荐记录"])
 async def get_recommend_sim_trades_api(months: int = 3, capital: float = 100000,
                                        gap: float = 5.0, lots: bool = True,
-                                       mode: str = 'open', limit: int = 2000):
+                                       mode: str = 'open', limit: int = 2000,
+                                       regime: bool = False):
     """回测曲线的逐笔成交明细（2026-12-04，用户"只有曲线没有买卖记录，无法信服"）。
 
     与 `/api/recommend-sim` 共用 `services/pick/rec_sim.py` 的 `plan()/run()`，
@@ -146,7 +148,7 @@ async def get_recommend_sim_trades_api(months: int = 3, capital: float = 100000,
     try:
         data = await asyncio.to_thread(
             rec_sim.trades_detail, months=months, capital=capital, mode=mode,
-            auction_max_gap=gap, whole_lots=lots, limit=_limit)
+            auction_max_gap=gap, whole_lots=lots, limit=_limit, regime=bool(regime))
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
     except Exception as error:

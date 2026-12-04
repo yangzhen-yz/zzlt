@@ -250,7 +250,8 @@ def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str =
 
 
 def run(orders: List[Dict], capital: float, whole_lots: bool = True,
-        sizing: Optional[bool] = None, sizing_opts: Optional[Dict] = None) -> Dict:
+        sizing: Optional[bool] = None, sizing_opts: Optional[Dict] = None,
+        regime_map: Optional[Dict[str, Dict]] = None) -> Dict:
     """按交易日推进：先结算当天到期的卖出，再用**当时可用**的现金买当天的单。
 
     这一步不能省：竞价口径一笔占两天，若把每笔当成"当天买当天回款"来复利，
@@ -260,6 +261,11 @@ def run(orders: List[Dict], capital: float, whole_lots: bool = True,
     ——`budget = cash / 当天要买的只数`，满仓等分、不留缓冲。打开后每笔仓位取
     「风险预算÷止损幅度」与「单票上限」的较小值，再被「当天剩余总敞口」和现金夹住。
     对照脚本可以直接传 sizing=True/False 与 sizing_opts 覆盖参数，不必改配置。
+
+    `regime_map`（2026-12-04）：`{买入日: {mult, expoMult, ...}}`，由
+    `services/pick/market_regime.py` 按指数 MA20 生成。给了就在**最终仓位**上乘 `mult`、
+    并把当天总敞口上限乘 `expoMult`——老规则与 sizing v2 两条路径都生效。不传则逐字节
+    维持原行为（默认口径不变，历史曲线可比）。
     """
     opts = dict(sizing_opts or {})
     if sizing is None:
@@ -293,16 +299,24 @@ def run(orders: List[Dict], capital: float, whole_lots: bool = True,
             cash += p['proceeds']
             trades.append(p)
         todays = buy_days.get(day) or []
+        # 行情档位（2026-12-04）：没传 regime_map 时 mult=1、expo=原值，与原行为逐字节一致。
+        _rm = (regime_map or {}).get(day) or {}
+        _r_mult = float(_rm.get('mult', 1.0) or 1.0)
+        _r_expo = exposure_cap * float(_rm.get('expoMult', 1.0) or 1.0)
+        if todays and _rm:
+            stats.setdefault('regime_hits', {})
+            stats['regime_hits'][_rm.get('level', '?')] = \
+                stats['regime_hits'].get(_rm.get('level', '?'), 0) + 1
         if todays and cash > 0:
             equity = cash + sum(p['cost'] for p in open_pos)      # 买之前当天的净值（成本法）
             held = equity - cash                                   # 已被持仓占用的敞口
             if len(todays) == 1:
                 stats['one_stock_days'] += 1                        # "当天只 1 只→一笔押满"那种日子
             if sizing:
-                # 每笔目标仓位 = min(风险预算÷止损幅度, 单票上限)，
+                # 每笔目标仓位 = min(风险预算÷止损幅度, 单票上限) × 行情倍数，
                 # 再被"当天剩余总敞口"和可用现金夹住；关掉 sizing 就一个字都不受影响
-                per = equity * min(risk / stop if stop > 0 else 1.0, cap)
-                room = max(0.0, equity * exposure_cap - held)
+                per = equity * min(risk / stop if stop > 0 else 1.0, cap) * _r_mult
+                room = max(0.0, equity * _r_expo - held)
                 budget = min(per, room / len(todays), cash / len(todays))
                 if budget <= 0:
                     stats['no_room'] += len(todays)
@@ -310,13 +324,13 @@ def run(orders: List[Dict], capital: float, whole_lots: bool = True,
                         unsold.append((o['r'], '总敞口已满（风险预算口径），今天不加仓'))
                     continue
             else:
-                budget = cash / len(todays)
+                budget = cash / len(todays) * _r_mult
             committed = 0.0
             for o in todays:
                 budget_i = budget
                 if sizing:
-                    # 逐笔扣减：除了单票上限，还要保证"当天累计敞口"不越 exposure_cap 那条线
-                    left = max(0.0, equity * exposure_cap - held - committed)
+                    # 逐笔扣减：除了单票上限，还要保证"当天累计敞口"不越 expo 那条线
+                    left = max(0.0, equity * _r_expo - held - committed)
                     budget_i = min(budget, left, cash)
                     if budget_i <= 0:
                         stats['cap_hits'] += 1
@@ -376,9 +390,11 @@ def run(orders: List[Dict], capital: float, whole_lots: bool = True,
 
 def _curve_stats(entry: str, mode: str, recs, bars, capital: float,
                  auction_max_gap: float, whole_lots: bool,
-                 sizing: Optional[bool] = None, sizing_opts: Optional[Dict] = None) -> Dict:
+                 sizing: Optional[bool] = None, sizing_opts: Optional[Dict] = None,
+                 regime_map: Optional[Dict[str, Dict]] = None) -> Dict:
     orders, skipped = plan(recs, bars, mode, entry=entry, auction_max_gap=auction_max_gap)
-    res = run(orders, capital, whole_lots=whole_lots, sizing=sizing, sizing_opts=sizing_opts)
+    res = run(orders, capital, whole_lots=whole_lots, sizing=sizing, sizing_opts=sizing_opts,
+              regime_map=regime_map)
     trades, unsold = res['trades'], skipped + [(o, w) for o, w in res['unsold']]
     rets = [t['ret'] for t in trades]
     cost_sum = sum(t['cost'] for t in trades)
@@ -416,17 +432,25 @@ def _curve_stats(entry: str, mode: str, recs, bars, capital: float,
 def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = None,
              auction_max_gap: float = 5.0, whole_lots: bool = True,
              with_benchmark: bool = False, sizing: Optional[bool] = None,
-             sizing_opts: Optional[Dict] = None) -> Dict:
+             sizing_opts: Optional[Dict] = None, regime: bool = False) -> Dict:
     """一次算完两条真实成交口径（尾盘买 × 开盘卖/尾盘卖），给页面用。
 
     默认窗口=近 3 个月（与用户提的问题一致）；`since` 可以指定起始日。
     全程只读两个 SQLite 库，耗时约 0.2s（基准背景另加 ~2.5s，默认不算）。
+
+    `regime=True`（2026-12-04）时按 `market_regime` 的指数 MA20 档位缩放仓位，
+    默认 **False**——主曲线是历史评估基准，改口径会让之前看到的数字不可比，
+    所以档位只在页面开关打开时才生效。
     """
     if not since:
         since = (datetime.now() - timedelta(days=months * 31)).strftime('%Y-%m-%d')
     recs, bars = load(since)
     days = sorted({r['rec_date'] for r in recs})
     last_bar = max((b[-1][0] for b in bars.values() if b), default='')
+    regime_map = None
+    if regime:
+        from services.pick import market_regime
+        regime_map = market_regime.series(since)
     out = {
         'window': {
             'since': since, 'until': days[-1] if days else '',
@@ -436,14 +460,19 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
         'capital': capital,
         'auctionMaxGap': auction_max_gap,
         'wholeLots': whole_lots,
+        'regime': regime,
         'curves': [],
         'generatedAt': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
     }
+    if regime_map is not None:
+        from services.pick import market_regime
+        out['regimeInfo'] = market_regime.summary(regime_map)
     for entry in ('tailclose',):
         for mode in ('open', 'close'):
             out['curves'].append(_curve_stats(entry, mode, recs, bars, capital,
                                               auction_max_gap, whole_lots,
-                                              sizing=sizing, sizing_opts=sizing_opts))
+                                              sizing=sizing, sizing_opts=sizing_opts,
+                                              regime_map=regime_map))
     if with_benchmark:
         out['benchmark'] = benchmark(since)
     return out
@@ -451,7 +480,8 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
 
 def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open',
                   since: Optional[str] = None, auction_max_gap: float = 5.0,
-                  whole_lots: bool = True, limit: int = 2000) -> Dict:
+                  whole_lots: bool = True, limit: int = 2000,
+                  regime: bool = False) -> Dict:
     """逐笔成交明细（2026-12-04）：把曲线上的每笔买卖摊开成可核对的流水。
 
     为什么单开一个接口：`simulate()` 的结果进 SWR 缓存、两条口径一次算完，把上百笔
@@ -476,7 +506,11 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
     last_bar = max((b[-1][0] for b in bars.values() if b), default='')
     orders, skipped = plan(recs, bars, mode, entry='tailclose',
                            auction_max_gap=auction_max_gap)
-    res = run(orders, capital, whole_lots=whole_lots)
+    regime_map = None
+    if regime:
+        from services.pick import market_regime
+        regime_map = market_regime.series(since)
+    res = run(orders, capital, whole_lots=whole_lots, regime_map=regime_map)
     trades = res['trades']
 
     rows = []
@@ -498,6 +532,9 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
             # （sh603999 实拍：3000 股 × 0.00027 = 0.81 元），展示层再决定显示几位。
             'buyPrice': t['entry_price'], 'sellPrice': t['exit_price'],
             'shares': t['shares'], 'cost': cost, 'proceeds': t['proceeds'],
+            # 档位（2026-12-04）：只在开了 regime 时有值，方便逐笔核对"这笔是按哪档下的仓"
+            'regime': ((regime_map or {}).get(t['buy_date']) or {}).get('label'),
+            'regimeMult': ((regime_map or {}).get(t['buy_date']) or {}).get('mult'),
             'pnl': pnl, 'ret': round(t['ret'], 2),
             'note': t.get('note') or '',
         })
@@ -518,7 +555,7 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
     rets = [r['ret'] for r in rows]
     cost_sum = sum(r['cost'] for r in rows)
     total = len(rows)
-    return {
+    _ret = {
         'window': {'since': since, 'until': days[-1] if days else '',
                    'recDays': len(days), 'recCount': len(recs),
                    'lastKlineDate': last_bar, 'months': months},
@@ -541,8 +578,15 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
         'totalRows': total,
         'skipped': skipped_rows,
         'byDay': by_day,
+        'regime': regime,
         'generatedAt': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
     }
+    if regime_map is not None:
+        from services.pick import market_regime
+        out_regime = market_regime.summary(regime_map)
+        out_regime['hits'] = res.get('sizing', {}).get('regime_hits') or {}
+        return {**_ret, 'regimeInfo': out_regime}
+    return _ret
 
 
 def open_hold_excess(months: int = 6, since: Optional[str] = None,
