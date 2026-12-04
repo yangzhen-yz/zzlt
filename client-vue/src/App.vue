@@ -134,8 +134,8 @@
         >
           <TabOptimization />
         </div>
-        <!-- 口径与开关（复盘组第三个子页，2026-10-17）：把原先写死在 config.py 的选股条件
-             搬到界面上改，配实时影响预览；读=登录即可，写=管理员账号 -->
+        <!-- 口径与开关（2026-10-17 上线，2026-12-04 从复盘组移到运维组）：把原先写死在
+             config.py 的选股条件搬到界面上改，配实时影响预览；读=登录即可，写=管理员账号 -->
         <div
           :class="['tab-content', { active: activeTab === 'tab-settings' }]"
           v-show="activeTab === 'tab-settings'"
@@ -284,12 +284,14 @@
     {
       key: 'review',
       label: '复盘',
-      tabs: ['tab-review', 'tab-seat', 'tab-optimization', 'tab-settings', 'tab-backtest'].map(id => ({ id, label: TAB_LABELS[id] })),
+      tabs: ['tab-review', 'tab-seat', 'tab-optimization', 'tab-backtest'].map(id => ({ id, label: TAB_LABELS[id] })),
     },
     {
       key: 'ops',
       label: '运维',
-      tabs: ['tab-api-usage'].map(id => ({ id, label: TAB_LABELS[id] })),
+      // 2026-12-04：口径与开关从复盘组迁来。它是全站运行参数（含运维自愈），
+      // 挂在复盘下会让找运维开关的人先去翻每日收评；菜单归属改这里，hash 段 settings 不变。
+      tabs: ['tab-settings', 'tab-api-usage'].map(id => ({ id, label: TAB_LABELS[id] })),
     },
   ]
   tabGroups.forEach(g => {
