@@ -1507,6 +1507,23 @@ async def auto_generate_recommendations_task(source: str = 'manual'):
             except Exception as e:
                 print(f'[智能推荐] 行业映射持久化失败（不影响评分）: {e}')
 
+        # ===== 4.55 题材链 top1 跟随（2026-12-05，用户「直接改吧」）=====
+        # 价量维度已被反复否证；题材链是唯一有方向性正迹象的信号（超额 +0.43%~+0.86%，
+        # 但 t<1.1）。只做温和加分 + 打标签，不做硬筛——26 天样本不够一票否决。
+        # 只认当天链：T-1 链实测三档全负，theme_follow 内部会拒掉，宁可不加分。
+        # 异常一律吞掉，不影响原有评分与推荐（全程可回滚）。
+        try:
+            from services.pick.theme_follow import attach as _theme_attach
+            _theme_stat = await asyncio.to_thread(_theme_attach, all_results)
+            if _theme_stat.get('hits'):
+                from app.cfg_recommend import THEME_FOLLOW_BONUS as _tf_bonus
+                print(f'[题材跟随] 当日链 {_theme_stat["day"]}「{_theme_stat["chain"]}」'
+                      f'命中 {_theme_stat["hits"]} 只（+{_tf_bonus:g} 分），'
+                      f'剔涨停 {_theme_stat["skipped_sealed"]} 只')
+        except Exception as _te:
+            _theme_stat = {}
+            print(f'[题材跟随] 跳过（不影响原评分）: {type(_te).__name__}: {_te}')
+
         all_results.sort(key=lambda x: x['score']['total'], reverse=True)
 
         # ===== 5. 行业分散 + 过滤取前3（P2） =====
@@ -1811,6 +1828,12 @@ async def auto_generate_recommendations_task(source: str = 'manual'):
                 for _sym, _m in (modes or {}).items():
                     if _sym:
                         _labs.setdefault(_sym, {})['mode'] = _m
+                # 题材链跟随标签（2026-12-05）：加分已进 score.total，这里把命中原因
+                # 落到 labels，之后按快照的 T+1 实际结果继续验证这个 +0.43%~+0.86% 超额。
+                for _s in all_results:
+                    _tf = _s.get('themeFollow')
+                    if _tf:
+                        _labs.setdefault((_s.get('symbol') or '').lower(), {})['themeFollow'] = _tf
                 # RPS 影子标签（2026-10-22）：只落快照、**不参与评分**。
                 # 背景：rps.py 早就算出了全市场 RPS，但 recommend 从未把 rps_data 传进
                 # calc_stock_score_v2，第 13 因子一直是常数。本轮先把真实值与三种待验口径
