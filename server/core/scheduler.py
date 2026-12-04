@@ -931,7 +931,7 @@ def run_scheduler(register_only: bool = False):
             from app.config import REC_SIM_DAILY_MONTHS
             from services.support import app_settings
             if not app_settings.value('rec_sim_daily_enabled'):
-                print('[可成交性监控] 开关已关闭（复盘·口径与开关），本轮跳过')
+                print('[可成交性监控] 开关已关闭（运维·口径与开关），本轮跳过')
                 return
             rec_sim.record_daily(months=REC_SIM_DAILY_MONTHS)
         except Exception as e:
@@ -1138,7 +1138,7 @@ def run_scheduler(register_only: bool = False):
             import importlib.util as _ilu
             from services.support import app_settings
             if not app_settings.value('shadow_eval_daily_enabled'):
-                print('[影子对照] 开关已关闭（复盘·口径与开关），本轮跳过')
+                print('[影子对照] 开关已关闭（运维·口径与开关），本轮跳过')
                 return
             _dir = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
             spec = _ilu.spec_from_file_location('shadow_eval',
@@ -1339,7 +1339,7 @@ def run_scheduler(register_only: bool = False):
             import importlib.util as _ilu
             from services.support import app_settings
             if not app_settings.value('westock_crosscheck_enabled'):
-                print('[双源校验] 开关已关闭（复盘·口径与开关），本轮跳过')
+                print('[双源校验] 开关已关闭（运维·口径与开关），本轮跳过')
                 return
             _dir = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
             spec = _ilu.spec_from_file_location('westock_crosscheck',
