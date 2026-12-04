@@ -284,14 +284,14 @@
     {
       key: 'review',
       label: '复盘',
-      tabs: ['tab-review', 'tab-seat', 'tab-optimization', 'tab-backtest'].map(id => ({ id, label: TAB_LABELS[id] })),
+      tabs: ['tab-review', 'tab-seat', 'tab-backtest'].map(id => ({ id, label: TAB_LABELS[id] })),
     },
     {
       key: 'ops',
       label: '运维',
-      // 2026-12-04：口径与开关从复盘组迁来。它是全站运行参数（含运维自愈），
-      // 挂在复盘下会让找运维开关的人先去翻每日收评；菜单归属改这里，hash 段 settings 不变。
-      tabs: ['tab-settings', 'tab-api-usage'].map(id => ({ id, label: TAB_LABELS[id] })),
+      // 2026-12-04：口径与开关、自动优化从复盘组迁来。前者是全站运行参数（含运维自愈），
+      // 后者是每天定时任务的参数/门槛调优，都属运维；菜单归属改这里，hash 段不变。
+      tabs: ['tab-settings', 'tab-optimization', 'tab-api-usage'].map(id => ({ id, label: TAB_LABELS[id] })),
     },
   ]
   tabGroups.forEach(g => {
