@@ -140,6 +140,18 @@ def main():
         cfg = open(os.path.join(ROOT, 'app', 'cfg_recommend.py'), encoding='utf-8').read()
         ck('cfg 导出 THEME_FOLLOW_ENABLED', "'THEME_FOLLOW_ENABLED'" in cfg)
         ck('cfg 导出 THEME_FOLLOW_BONUS', "'THEME_FOLLOW_BONUS'" in cfg)
+
+        # --- 8. 可见路径：命中链名必须进推荐理由（否则用户看不到） ---
+        from services.pick.recommend import gen_recommend_reason_server
+        base = {'volumeRatio': 1.0, 'turnoverRate': 2.0}
+        plain = gen_recommend_reason_server(dict(base), {'total': 70, 'label': '强势'})
+        hit = gen_recommend_reason_server(
+            dict(base, themeFollow={'rank': 1, 'chain': '量子科技链', 'bonus': 5.0}),
+            {'total': 75, 'label': '强势'})
+        ck('理由里有题材链名', '量子科技链' in hit, hit[:120])
+        ck('理由标明 rank1 与加分', '题材链第一' in hit and '+5' in hit, hit[:120])
+        ck('未命中不出现题材链字样', '题材链' not in plain, plain[:120])
+        ck('命中后不重复兜底理由', '综合评分' not in hit, hit[:120])
     finally:
         tf.THEME_FOLLOW_ENABLED = old_enabled
         tf.THEME_FOLLOW_BONUS = old_bonus

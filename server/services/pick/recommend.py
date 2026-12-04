@@ -677,6 +677,16 @@ def gen_recommend_reason_server(stock: Dict, score_result: Dict) -> str:
     except Exception:
         pass
 
+    # 题材链 top1 跟随（2026-12-05）：命中的票把链名写进推荐理由，
+    # 智能推荐页的推荐卡片直接可见——否则打了标签用户也看不到，等于没接。
+    # 只加这一句，不改评分、不改分数、不改买卖点。
+    try:
+        _tf = stock.get('themeFollow') or {}
+        if _tf.get('rank') == 1 and _tf.get('chain'):
+            reasons.insert(0, f'题材链第一「{_tf["chain"]}」成分（+{_tf.get("bonus", 0):g}分）')
+    except Exception:
+        pass
+
     if not reasons:
         reasons.append(f'综合评分{score_result.get("total", 0)}分，符合{score_result.get("label", "")}特征')
 
