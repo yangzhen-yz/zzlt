@@ -209,6 +209,107 @@
         </div>
       </section>
 
+      <!-- 逐笔成交明细（2026-12-04）：用户原话"只有曲线没有买卖记录，无法信服"。
+           所以它默认就加载、默认展开，不用点任何按钮；口径跟主卡那条线完全同一套引擎
+           （rec_sim.plan/run），切"次日尾盘卖"能看到同一批票换卖法的真实差别。 -->
+      <section class="bt-card">
+        <header class="bt-card-h">
+          <h3>逐笔成交明细</h3>
+          <div class="bt-td-tabs">
+            <button
+              v-for="m in TD_MODES"
+              :key="m.k"
+              class="bt-leg"
+              :class="{ on: tdMode === m.k }"
+              @click="switchTd(m.k)"
+            >
+              {{ m.label }}
+            </button>
+          </div>
+        </header>
+
+        <div v-if="tdLoading" class="bt-note">正在按曲线同一套撮合规则摊开逐笔成交…</div>
+        <div v-else-if="tdError" class="bt-error">{{ tdError }}</div>
+        <template v-else-if="td">
+          <div class="bt-td-sum">
+            <span><b>{{ td.summary.trades }}</b> 笔成交</span>
+            <span>期末 <b :class="signCls(td.summary.end - td.capital)">{{ fmt(td.summary.end) }}</b></span>
+            <span>合计 <b :class="signCls(td.summary.retPct)">{{ pct(td.summary.retPct) }}</b></span>
+            <span>已实现 <b :class="signCls(td.summary.pnlTotal)">{{ signed(td.summary.pnlTotal) }}</b></span>
+            <span>胜率 <b>{{ td.summary.winRate == null ? '—' : td.summary.winRate + '%' }}</b></span>
+            <span>均笔 <b :class="signCls(td.summary.avgEqual)">{{ pct(td.summary.avgEqual) }}</b></span>
+            <span>最大回撤 <b class="loss">−{{ td.summary.mdd }}%</b></span>
+            <span>剔除 <b>{{ td.summary.skipped }}</b> 笔</span>
+          </div>
+
+          <table class="bt-table bt-td-t">
+            <thead>
+              <tr>
+                <th class="bt-name">买入日</th>
+                <th class="bt-name">卖出日</th>
+                <th class="bt-name">代码</th>
+                <th class="bt-name">名称</th>
+                <th>买价</th>
+                <th>卖价</th>
+                <th>股数</th>
+                <th>成本</th>
+                <th>回款</th>
+                <th>盈亏</th>
+                <th>收益率</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in tdRows" :key="r.buyDate + r.symbol">
+                <td class="bt-name">{{ (r.buyDate || '').slice(5) }}</td>
+                <td class="bt-name">{{ (r.sellDate || '').slice(5) }}</td>
+                <td class="bt-name bt-code">{{ r.symbol }}</td>
+                <td class="bt-name">{{ r.name }}</td>
+                <td>{{ r.buyPrice.toFixed(2) }}</td>
+                <td>{{ r.sellPrice.toFixed(2) }}</td>
+                <td>{{ r.shares }}</td>
+                <td>{{ fmt(r.cost) }}</td>
+                <td>{{ fmt(r.proceeds) }}</td>
+                <td :class="signCls(r.pnl)">{{ signed(r.pnl) }}</td>
+                <td :class="signCls(r.ret)">{{ pct(r.ret) }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-if="td.rows.length > tdRows.length" class="bt-td-more">
+            <button class="bt-mini" @click="tdLimit += 100">
+              再显示 100 笔（已显示 {{ tdRows.length }} / {{ td.rows.length }}）
+            </button>
+          </div>
+          <p class="bt-fine">
+            最近的在最上面。买入价＝当日真实推荐价（落在 [最低,最高] 之外说明期间除过权，退回复权收盘）；
+            成本含佣金万 5（单笔最低 5 元）与过户费万 0.1，回款已扣印花税万 5；当日有几只就均分当时可用现金、
+            100 股一手，所以高价票会少买——这就是曲线本身的口径，不是另算一套。
+            价格为前复权价、按两位显示，成本/回款/盈亏是精确值；逐笔盈亏合计与「期末−期初」逐分对齐。
+          </p>
+
+          <details class="bt-td-skip">
+            <summary>被剔除的 {{ td.skipped.length }} 笔：没买进去的票，逐条列原因</summary>
+            <table class="bt-table">
+              <thead>
+                <tr>
+                  <th class="bt-name">推荐日</th>
+                  <th class="bt-name">代码</th>
+                  <th class="bt-name">名称</th>
+                  <th class="bt-name">原因</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(s, i) in td.skipped" :key="i">
+                  <td class="bt-name">{{ (s.recDate || '').slice(5) }}</td>
+                  <td class="bt-name bt-code">{{ s.symbol }}</td>
+                  <td class="bt-name">{{ s.name }}</td>
+                  <td class="bt-name">{{ s.reason }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </details>
+        </template>
+      </section>
+
       <section class="bt-card">
         <header class="bt-card-h">
           <h3>推荐的真实胜率</h3>
@@ -542,6 +643,47 @@
   const lab = ref(null) // 最近一次因子体检（每周六离线跑）
   const labError = ref('')
   const benchLoading = ref(false) // 同期等权背景单独要 2~3 秒，先出曲线再后台补它
+
+  // 逐笔成交明细（2026-12-04）：用户"只有曲线没有买卖记录，无法信服"。
+  // 独立接口按需算（约 0.2s、不进 SWR 缓存，避免"曲线已更新、明细还是旧的"），
+  // 但首屏自动拉一次，默认就展开——藏在折叠里等于没给。
+  const TD_MODES = [
+    { k: 'open', label: '次日开盘卖' },
+    { k: 'close', label: '次日尾盘卖' },
+  ]
+  const tdMode = ref('open')
+  const td = ref(null)
+  const tdLoading = ref(false)
+  const tdError = ref('')
+  const tdLimit = ref(50)
+  const tdRows = computed(() =>
+    ((td.value && td.value.rows) || []).slice().reverse().slice(0, tdLimit.value)
+  )
+  // 带符号的金额：+210 / −143（负数用真减号，和页面其它地方一致）
+  const signed = v => {
+    const n = Number(v) || 0
+    return `${n > 0 ? '+' : n < 0 ? '−' : ''}${Math.abs(Math.round(n)).toLocaleString('zh-CN')}`
+  }
+  async function loadTrades(mode) {
+    tdLoading.value = true
+    tdError.value = ''
+    try {
+      const d = await apiFetch(
+        `/api/recommend-sim-trades?months=${months.value}&mode=${mode}&capital=${capital}`
+      )
+      td.value = d.data
+      tdLimit.value = 50
+    } catch (e) {
+      tdError.value = '逐笔成交明细加载失败：' + (e.message || e)
+    } finally {
+      tdLoading.value = false
+    }
+  }
+  function switchTd(mode) {
+    if (tdMode.value === mode) return
+    tdMode.value = mode
+    loadTrades(mode)
+  }
 
   const W = 760,
     H = 230,
@@ -918,12 +1060,14 @@
   function setMonths(m) {
     months.value = m
     loadSim(!!bench.value)
+    loadTrades(tdMode.value) // 窗口变了，明细必须跟着同窗口重算，否则和曲线对不上
   }
 
   onMounted(async () => {
     // 曲线先出（服务端 30 分钟缓存里就那份），同期等权背景要再多 2~3 秒 → 后台补，
     // 不挡首屏；但**必须自动补**，否则默认态只有绝对收益，满屏负数没参照（2026-11-02 改）
     await loadSim(false)
+    loadTrades(tdMode.value) // 与曲线并行拉，不挡首屏
     loadBench()
     loadExcess()
     loadLab()
@@ -1241,6 +1385,48 @@
   }
   .bt-table .bt-name {
     text-align: left;
+  }
+  /* 逐笔成交明细（2026-12-04）：表格宽，手机上允许横向滑动，别把整页撑破 */
+  .bt-td-tabs {
+    display: flex;
+    gap: 6px;
+  }
+  .bt-td-sum {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .bt-td-sum b {
+    font-weight: 600;
+  }
+  .bt-td-t {
+    display: block;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+  .bt-td-t td,
+  .bt-td-t th {
+    white-space: nowrap;
+  }
+  .bt-td-t .bt-code {
+    font-variant-numeric: tabular-nums;
+    color: var(--text-tertiary);
+  }
+  .bt-td-more {
+    margin-top: 8px;
+    text-align: center;
+  }
+  .bt-td-skip {
+    margin-top: 10px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .bt-td-skip summary {
+    cursor: pointer;
+    color: var(--text-tertiary);
   }
   .bt-table tr.dim {
     opacity: 0.45;
