@@ -54,6 +54,16 @@
             </button>
           </div>
         </header>
+        <!-- 口径提醒（2026-12-04）：用户「有些票尾盘是封死涨停的，你根本买不到」。
+             实线是乐观口径（含"按涨停价买回封票"的假设），虚线是严格口径，差距全写出来。 -->
+        <div v-if="sealGap" class="bt-alert">
+          <b>口径提醒</b>：实线是乐观口径（{{ sealGap.looseTrades }} 笔），其中
+          <b>{{ sealGap.dropped }} 笔</b>是「14:45 记录价已等于涨停价、却按涨停价买入」的假设——
+          那一刻已经封死，挂单就是排队，实际大概率买不到。虚线是严格口径（这
+          {{ sealGap.dropped }} 笔视为买不到，只剩 {{ sealGap.strictTrades }} 笔）。
+          两者差 <b>{{ sealGap.diff }}pp</b>：<b>近 3 个月真实下界是
+          {{ sealGap.strictRet }}%</b>，乐观口径是 {{ sealGap.looseRet }}%。
+        </div>
         <!-- 行情档位开关（2026-12-04）：用户问"仓位怎么不看行情"。默认关＝历史评估基准不变，
              打开后才按指数 MA20 三档缩放仓位，曲线与逐笔明细一起重算。 -->
         <div class="bt-regime-row">
@@ -244,6 +254,14 @@
               @click="switchTd(m.k)"
             >
               {{ m.label }}
+            </button>
+            <button
+              class="bt-leg"
+              :class="{ on: tdStrict }"
+              title="严格口径：14:45 记录价已等于涨停价的票视为买不到"
+              @click="switchTdStrict()"
+            >
+              {{ tdStrict ? '严格封板' : '乐观口径' }}
             </button>
           </div>
         </header>
@@ -670,6 +688,27 @@
   // 之前看到的 6.77% 就不可比了。打开后曲线与逐笔明细一起按档位重算。
   const regime = ref(false)
   const regimeInfo = computed(() => (data.value && data.value.regimeInfo) || null)
+
+  // 双口径差距（2026-12-04）：乐观口径里有多少笔是"按涨停价买回封票"，
+  // 以及严格口径下真实收益是多少。数字全部来自后端同一份 curves，不在前端自己算账。
+  const strictCurve = computed(
+    () => curves.value.find(c => c.key === 'tailclose_open_strict') || null
+  )
+  const sealGap = computed(() => {
+    const loose = curves.value.find(c => c.key === 'tailclose_open')
+    const strict = strictCurve.value
+    if (!loose || !strict) return null
+    const dropped = (loose.trades || 0) - (strict.trades || 0)
+    if (dropped <= 0) return null
+    return {
+      dropped,
+      looseTrades: loose.trades,
+      strictTrades: strict.trades,
+      looseRet: pct(loose.retPct),
+      strictRet: pct(strict.retPct),
+      diff: Math.abs((loose.retPct || 0) - (strict.retPct || 0)).toFixed(2),
+    }
+  })
   function toggleRegime() {
     regime.value = !regime.value
     loadSim(!!bench.value, true)
@@ -684,6 +723,7 @@
     { k: 'close', label: '次日尾盘卖' },
   ]
   const tdMode = ref('open')
+  const tdStrict = ref(false)   // 明细口径：false=乐观（含按涨停价买回封票），true=严格封板
   const td = ref(null)
   const tdLoading = ref(false)
   const tdError = ref('')
@@ -703,7 +743,8 @@
     tdError.value = ''
     try {
       const d = await apiFetch(
-        `/api/recommend-sim-trades?months=${months.value}&mode=${mode}&capital=${capital}&regime=${regime.value ? 1 : 0}`
+        `/api/recommend-sim-trades?months=${months.value}&mode=${mode}&capital=${capital}` +
+          `&regime=${regime.value ? 1 : 0}&strict=${tdStrict.value ? 1 : 0}`
       )
       td.value = d.data
       tdLimit.value = 15
@@ -717,6 +758,10 @@
     if (tdMode.value === mode) return
     tdMode.value = mode
     loadTrades(mode)
+  }
+  function switchTdStrict() {
+    tdStrict.value = !tdStrict.value
+    loadTrades(tdMode.value)
   }
 
   const W = 760,
@@ -741,7 +786,10 @@
   const visible = computed(() => curves.value.filter(c => shown.value.has(c.key)))
   const byKey = k => curves.value.find(c => c.key === k) || { retPct: 0, end: capital, nav: [], mdd: 0 }
   // 2026-11-24：假设口径（auction/filled）已从引擎与页面彻底删除，首屏只画两条真实成交曲线。
-  const PRIOR_SHOWN = ['tailclose_open', 'tailclose_close']
+  // 2026-12-04：再加两条"严格封板"虚线——14:45 记录价已等于涨停价的票视为买不到，
+  // 与乐观口径并排，差距就是"买不到的票贡献了多少"。四条一起默认显示，不让人只看好看的那条。
+  const PRIOR_SHOWN = ['tailclose_open', 'tailclose_close',
+    'tailclose_open_strict', 'tailclose_close_strict']
   const head = computed(() => byKey('tailclose_open')) // 主卡＝唯一可执行的买入口径
   const bench = computed(() =>
     data.value && data.value.benchmark && data.value.benchmark.available ? data.value.benchmark : null
@@ -809,9 +857,14 @@
     shown.value = n
   }
   const hueOf = c => HUE[c.mode] || 'var(--text-tertiary)'
-  const dashOf = c => DASH[c.entry]
-  const lineStyle = linestyleOf
-  const short = c => (c.sideLabel ? `${c.sideLabel}·${c.modeLabel}` : `${c.entryLabel.split('（')[0]}·${c.modeLabel}`)
+  // 严格封板口径（2026-12-04）一律画虚线：同一卖法同色，靠线型区分"乐观/严格"，
+  // 这样图例里 4 条线是两组对照，而不是四种不相干的颜色。
+  const dashOf = c => (c.strict ? '5 3' : DASH[c.entry])
+  const lineStyle = c => (c.strict ? 'dashed' : linestyleOf(c))
+  const short = c =>
+    (c.sideLabel
+      ? `${c.sideLabel}·${c.modeLabel}`
+      : `${c.entryLabel.split('（')[0]}·${c.modeLabel}`) + (c.strict ? '·严格封板' : '')
 
   /* ---------- 资金曲线（坐标换算全在 utils/chart.js，那边有 Node 断言） ---------- */
   const BOX = { w: W, h: H, pl: PAD_L, pr: PAD_R, pt: PAD_T, pb: PAD_B }
@@ -965,7 +1018,7 @@
     error.value = ''
     try {
       const d = await apiFetch(
-        `/api/recommend-sim?months=${months.value}&bench=${withBench ? 1 : 0}&regime=${regime.value ? 1 : 0}`
+        `/api/recommend-sim?months=${months.value}&bench=${withBench ? 1 : 0}&regime=${regime.value ? 1 : 0}&strict=1`
       )
       data.value = d.data
       // 拆批次曲线（上午档/下午档，快照 10-19 起）并进同一组图例；失败不影响主曲线
@@ -1423,6 +1476,20 @@
     text-align: left;
   }
   /* 逐笔成交明细（2026-12-04）：表格宽，手机上允许横向滑动，别把整页撑破 */
+  /* 口径提醒（2026-12-04）：必须显眼，否则又会变成"只看好看那条" */
+  .bt-alert {
+    margin: 6px 0 8px;
+    padding: 7px 10px;
+    border-left: 3px solid var(--accent-warning);
+    background: var(--bg-subtle, rgba(127, 127, 127, 0.07));
+    border-radius: 4px;
+    font-size: 11px;
+    line-height: 1.65;
+    color: var(--text-secondary);
+  }
+  .bt-alert b {
+    color: var(--text-primary, var(--text-secondary));
+  }
   .bt-regime-row {
     display: flex;
     flex-wrap: wrap;
