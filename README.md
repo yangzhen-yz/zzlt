@@ -813,7 +813,7 @@ Web 进程与工具会话都没权限杀它（11-13 实测 `Stop-Process` / `tas
 | 涨停/炸板/跌停三池 | `limit_pool_daily` | 180s 采、16:10 定版覆盖；价格转元、`raw` 留原始 JSON |
 | 活跃票 5 分钟线 | `history_minute.db` 的 `minute_5m` | 腾讯 m5 前向采集（默认关）；成交量手→股，接口不返成交额故 `amount` 为空——**不拿 volume×price 估一个数冒充成交额** |
 
-开关：`eval_lab_enabled`（默认开）、`auction_snapshot_enabled`（默认开）、`minute5_forward_enabled`（**默认关**）、`exit_rules_shadow_enabled` / `exit_rules_live_enabled`（默认 1 / 0），均在「复盘 → 口径与开关」热改。
+开关：`eval_lab_enabled`（默认开）、`auction_snapshot_enabled`（默认开）、`minute5_forward_enabled`（**默认关**）、`exit_rules_shadow_enabled` / `exit_rules_live_enabled`（默认 1 / 0），均在「运维 → 口径与开关」热改（2026-12-04 从复盘组迁到运维组）。
 
 ### 9.7 数据质量与评估口径统一（2026-11-01，代码已入库、线上已在跑）
 
