@@ -275,8 +275,8 @@
             </tbody>
           </table>
           <div v-if="td.rows.length > tdRows.length" class="bt-td-more">
-            <button class="bt-mini" @click="tdLimit += 100">
-              再显示 100 笔（已显示 {{ tdRows.length }} / {{ td.rows.length }}）
+            <button class="bt-mini" @click="tdLimit += 50">
+              再显示 50 笔（已显示 {{ tdRows.length }} / {{ td.rows.length }}）
             </button>
           </div>
           <p class="bt-fine">
@@ -655,7 +655,9 @@
   const td = ref(null)
   const tdLoading = ref(false)
   const tdError = ref('')
-  const tdLimit = ref(50)
+  // 首屏 15 条（2026-12-04 用户反馈）：50 条把页面拉太长，看最近两三周足够，
+  // 想往后翻再点"再显示 50 笔"。
+  const tdLimit = ref(15)
   const tdRows = computed(() =>
     ((td.value && td.value.rows) || []).slice().reverse().slice(0, tdLimit.value)
   )
@@ -672,7 +674,7 @@
         `/api/recommend-sim-trades?months=${months.value}&mode=${mode}&capital=${capital}`
       )
       td.value = d.data
-      tdLimit.value = 50
+      tdLimit.value = 15
     } catch (e) {
       tdError.value = '逐笔成交明细加载失败：' + (e.message || e)
     } finally {
