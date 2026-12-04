@@ -606,7 +606,7 @@ _REC_SIM_TTL = 1800                # 秒：底层一天才变一次（14:45 推�
 
 
 def rec_params_cacheable(months, capital=None, gap=None, lots=None, bench=None,
-                         regime=None) -> bool:
+                         regime=None, strict=None) -> bool:
     """回测三接口的参数是否落在"前端真会发"的白名单里（2026-11-07 修④）。
 
     为什么要有这个判定：`/api/recommend-sim`、`/api/recommend-sim-batch`、
@@ -635,6 +635,9 @@ def rec_params_cacheable(months, capital=None, gap=None, lots=None, bench=None,
     if regime is not None:
         # 行情档位只有开/关两档（2026-12-04），键空间不膨胀，两档都允许入表
         ok = ok and isinstance(regime, bool)
+    if strict is not None:
+        # 严格封板口径同样只有开/关（2026-12-04 双口径并排），两档都允许入表
+        ok = ok and isinstance(strict, bool)
     return ok
 
 

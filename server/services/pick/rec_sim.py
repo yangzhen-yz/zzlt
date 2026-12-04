@@ -121,7 +121,8 @@ def load(since: str) -> Tuple[List[Dict], Dict[str, List[tuple]]]:
 
 
 def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str = 'tailclose',
-         auction_max_gap: float = 5.0) -> Tuple[List[Dict], List[Tuple[Dict, str]]]:
+         auction_max_gap: float = 5.0,
+         strict_seal: bool = False) -> Tuple[List[Dict], List[Tuple[Dict, str]]]:
     """把每条推荐翻译成"哪天买、哪天卖、什么价"，先不谈钱 —— 资金循环交给 run()。
 
     mode: 'open' 次日开盘卖 / 'close' 次日尾盘（收盘）卖
@@ -200,6 +201,13 @@ def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str =
             if sealed_hard:
                 skipped.append((r, '一字涨停（全天无低于涨停价的成交）→买不到' if v2
                                 else '尾盘已封死涨停，买不到'))
+                continue
+            # 严格封板口径（2026-12-04，用户「有些票尾盘是封死涨停的，你根本买不到」）：
+            # 收盘回封的票里，如果 14:45 的记录价已经等于涨停价，说明那一刻就封死了，
+            # 按这个价挂单就是排队，实际大概率成交不了。默认口径把它当成买到了（note 里
+            # 只写"仍要排队"），这一档是它的诚实下界；`strict_seal=False` 时逐字节不变。
+            if strict_seal and sealed_at_close and lu_buy > 0 and rp >= lu_buy - REC_SIM_BOARD_EPS:
+                skipped.append((r, '尾盘已封死涨停（14:45 记录价=涨停价）→买不到'))
                 continue
             if idx + 1 >= len(series):
                 skipped.append((r, '次日无K线(未成交/停牌)'))
@@ -391,8 +399,10 @@ def run(orders: List[Dict], capital: float, whole_lots: bool = True,
 def _curve_stats(entry: str, mode: str, recs, bars, capital: float,
                  auction_max_gap: float, whole_lots: bool,
                  sizing: Optional[bool] = None, sizing_opts: Optional[Dict] = None,
-                 regime_map: Optional[Dict[str, Dict]] = None) -> Dict:
-    orders, skipped = plan(recs, bars, mode, entry=entry, auction_max_gap=auction_max_gap)
+                 regime_map: Optional[Dict[str, Dict]] = None,
+                 strict_seal: bool = False) -> Dict:
+    orders, skipped = plan(recs, bars, mode, entry=entry, auction_max_gap=auction_max_gap,
+                           strict_seal=strict_seal)
     res = run(orders, capital, whole_lots=whole_lots, sizing=sizing, sizing_opts=sizing_opts,
               regime_map=regime_map)
     trades, unsold = res['trades'], skipped + [(o, w) for o, w in res['unsold']]
@@ -404,10 +414,11 @@ def _curve_stats(entry: str, mode: str, recs, bars, capital: float,
     worst = min(trades, key=lambda t: t['ret']) if trades else None
     best = max(trades, key=lambda t: t['ret']) if trades else None
     return {
-        'key': f'{entry}_{mode}',
+        'key': f'{entry}_{mode}' + ('_strict' if strict_seal else ''),
+        'strict': strict_seal,
         'entry': entry, 'mode': mode,
         'entryLabel': ENTRIES[entry], 'modeLabel': MODES[mode],
-        'label': f'{ENTRIES[entry]} · {MODES[mode]}',
+        'label': f'{ENTRIES[entry]} · {MODES[mode]}' + ('（严格封板）' if strict_seal else ''),
         'default': (entry, mode) in [(e, m) for e, m in
                                      [tuple(k.rsplit('_', 1)) for k in DEFAULT_CURVES]],
         'nav': res['nav'],
@@ -432,7 +443,8 @@ def _curve_stats(entry: str, mode: str, recs, bars, capital: float,
 def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = None,
              auction_max_gap: float = 5.0, whole_lots: bool = True,
              with_benchmark: bool = False, sizing: Optional[bool] = None,
-             sizing_opts: Optional[Dict] = None, regime: bool = False) -> Dict:
+             sizing_opts: Optional[Dict] = None, regime: bool = False,
+             strict_seal: bool = False) -> Dict:
     """一次算完两条真实成交口径（尾盘买 × 开盘卖/尾盘卖），给页面用。
 
     默认窗口=近 3 个月（与用户提的问题一致）；`since` 可以指定起始日。
@@ -461,6 +473,7 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
         'auctionMaxGap': auction_max_gap,
         'wholeLots': whole_lots,
         'regime': regime,
+        'strictSeal': strict_seal,
         'curves': [],
         'generatedAt': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
     }
@@ -473,6 +486,15 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
                                               auction_max_gap, whole_lots,
                                               sizing=sizing, sizing_opts=sizing_opts,
                                               regime_map=regime_map))
+    if strict_seal:
+        # 双口径并排（2026-12-04）：额外算一套"14:45 已封死就算买不到"的诚实下界，
+        # 让页面把两条摆在一起，而不是只展示乐观那条。key 加 _strict 后缀。
+        for entry in ('tailclose',):
+            for mode in ('open', 'close'):
+                out['curves'].append(_curve_stats(entry, mode, recs, bars, capital,
+                                                  auction_max_gap, whole_lots,
+                                                  sizing=sizing, sizing_opts=sizing_opts,
+                                                  regime_map=regime_map, strict_seal=True))
     if with_benchmark:
         out['benchmark'] = benchmark(since)
     return out
@@ -481,7 +503,7 @@ def simulate(months: int = 3, capital: float = 100000.0, since: Optional[str] = 
 def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open',
                   since: Optional[str] = None, auction_max_gap: float = 5.0,
                   whole_lots: bool = True, limit: int = 2000,
-                  regime: bool = False) -> Dict:
+                  regime: bool = False, strict_seal: bool = False) -> Dict:
     """逐笔成交明细（2026-12-04）：把曲线上的每笔买卖摊开成可核对的流水。
 
     为什么单开一个接口：`simulate()` 的结果进 SWR 缓存、两条口径一次算完，把上百笔
@@ -505,7 +527,7 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
     days = sorted({r['rec_date'] for r in recs})
     last_bar = max((b[-1][0] for b in bars.values() if b), default='')
     orders, skipped = plan(recs, bars, mode, entry='tailclose',
-                           auction_max_gap=auction_max_gap)
+                           auction_max_gap=auction_max_gap, strict_seal=strict_seal)
     regime_map = None
     if regime:
         from services.pick import market_regime
@@ -579,6 +601,7 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
         'skipped': skipped_rows,
         'byDay': by_day,
         'regime': regime,
+        'strictSeal': strict_seal,
         'generatedAt': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
     }
     if regime_map is not None:

@@ -78,9 +78,11 @@ CALLS = {'sim': [], 'batch': [], 'excess': []}
 
 
 def _stub_sim(months=3, capital=100000.0, auction_max_gap=5.0, whole_lots=True,
-              with_benchmark=False, regime=False):
-    # regime（2026-12-04）：接口新增了行情档位开关，桩要跟上，否则路由一调用就 TypeError
-    CALLS['sim'].append((months, capital, auction_max_gap, whole_lots, with_benchmark, bool(regime)))
+              with_benchmark=False, regime=False, strict_seal=False):
+    # regime（2026-12-04 行情档位）、strict_seal（同日双口径并排）都要跟上，
+    # 否则路由一调用就 TypeError——这两个开关都是页面真会发的参数。
+    CALLS['sim'].append((months, capital, auction_max_gap, whole_lots,
+                         with_benchmark, bool(regime), bool(strict_seal)))
     return {'curve': {'months': months}, 'benchmark': {'available': False}}
 
 
