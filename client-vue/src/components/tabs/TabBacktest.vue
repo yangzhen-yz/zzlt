@@ -686,6 +686,25 @@
   import { apiFetch } from '../../utils/helpers'
   import { domainOf, xAt, yAt, polyline, gridValues, rollingAvg, weightedRate } from '../../utils/chart'
 
+  // 回测口径开关持久化（2026-12-05，用户「开关不应该是开启后永久生效吗？为什么每次刷新都是默认关」）。
+  // 只存这一个页面/这一个浏览器，不改全局默认——首次访问仍是关（历史基准口径）。
+  // 隐私模式 / 禁用存储时 try/catch 降级成"本次会话内有效"，不让页面崩。
+  const KEY_PREFIX = 'gupiao.bt.'
+  function readPref(key) {
+    try {
+      return localStorage.getItem(KEY_PREFIX + key) === '1'
+    } catch (e) {
+      return false
+    }
+  }
+  function writePref(key, on) {
+    try {
+      localStorage.setItem(KEY_PREFIX + key, on ? '1' : '0')
+    } catch (e) {
+      // 存储不可用时静默降级：开关本次会话内仍生效，只是刷新后回到默认
+    }
+  }
+
   const capital = 100000
   const months = ref(3)
   const loading = ref(true)
@@ -705,7 +724,8 @@
 
   // 行情档位开关（2026-12-04）：默认关 —— 主曲线是历史评估基准，口径一改，
   // 之前看到的 6.77% 就不可比了。打开后曲线与逐笔明细一起按档位重算。
-  const regime = ref(false)
+  // 2026-12-05：用户的"开"要跨刷新保留，初值从 localStorage 读。
+  const regime = ref(readPref('regime'))
   const regimeInfo = computed(() => (data.value && data.value.regimeInfo) || null)
 
   // 双口径差距（2026-12-04）：乐观口径里有多少笔是"按涨停价买回封票"，
@@ -730,14 +750,16 @@
   })
   function toggleRegime() {
     regime.value = !regime.value
+    writePref('regime', regime.value)
     loadSim(!!bench.value, true)
     loadTrades(tdMode.value)
   }
 
   // 区间买入（2026-12-04）：用户「不能直接取具体某个时刻，而是应该按区间随机买」。
   // 打开后后端多算两条 `_win` 曲线（并排、不替换老口径），买不买得到由 5 分钟 bar
-  // 逐根判定，不再靠 14:45 记录价猜。默认关 —— 老口径是历史基准。
-  const useWindow = ref(false)
+  // 逐根判定，不再靠 14:45 记录价猜。默认关 —— 老口径是历史基准；
+  // 2026-12-05 起用户的"开"跨刷新保留（同上 localStorage）。
+  const useWindow = ref(readPref('window'))
   const winCurve = computed(
     () => curves.value.find(c => c.key === 'tailclose_open_win') || null
   )
@@ -759,6 +781,7 @@
   })
   function toggleWindow() {
     useWindow.value = !useWindow.value
+    writePref('window', useWindow.value)
     loadSim(!!bench.value, true)
     loadTrades(tdMode.value)
   }
