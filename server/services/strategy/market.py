@@ -16,7 +16,12 @@ _ALERT_FILE = os.path.join(
     'data', 'market_alert.json')
 
 def save_market_alert(alert_data: Dict):
-    """保存最新大盘预警到文件（供前端轮询）"""
+    """保存**最近一次扫描的真实快照**到文件（供前端轮询）。
+
+    2026-12-04：此前只在「风险评分达阈值」时写文件，低风险时既不更新也不清除，
+    下午风险回落后页面会一整晚挂着上午的高分快照（实拍 10:30 的 72 挂到 17:18）。
+    现在每次扫描都写，是否弹预警由 `alert` 字段决定 —— 文件是数据，不是命令。
+    """
     try:
         alert_data['savedAt'] = datetime.now().isoformat()
         with open(_ALERT_FILE, 'w', encoding='utf-8') as f:
@@ -592,25 +597,36 @@ async def predict_market_risk() -> Dict:
 
 
 async def run_scheduled_market_alert():
-    """定时任务：自动扫描大盘风险并保存预警（供前端轮询推送）"""
+    """定时任务：扫描大盘风险 → 写真实快照 → 只有达阈值才让前端弹预警。
+
+    2026-12-04 把「数据快照」和「预警推送」拆开（用户问"为啥盘后还是 10:30 的快照"）：
+    旧写法只在 `risk>=40 and status!='safe'` 时 save，否则只 print「暂无预警」——
+    文件留在上次高分那次不动。今天 13:05/14:00 两次扫描都跑了（rc=0、评分回落），
+    但 10:30 的 72 一直挂到 17:18，行动台把它降级成"非此刻"也还是个误导数字。
+    现在**每次都 save 真实评分与时刻**，另写 `alert` 布尔字段供前端决定是否弹窗；
+    低风险时 `prediction` 留空，避免前端拿旧的行动文案配新分数。
+    """
     try:
         print('[大盘预警] 定时扫描开始...')
         result = await predict_market_risk()
         risk_score = result.get('riskScore', 0)
         predict_status = result.get('predictStatus', 'safe')
+        is_alert = risk_score >= MARKET_ALERT_RISK_THRESHOLD and predict_status != 'safe'
 
-        # 风险评分 >= 阈值时保存预警
-        if risk_score >= MARKET_ALERT_RISK_THRESHOLD and predict_status != 'safe':
-            save_market_alert({
-                'date': date.today().isoformat(),
-                'riskScore': risk_score,
-                'predictStatus': predict_status,
-                'prediction': result.get('prediction', {}),
-                'signals': result.get('signals', {}),
-                'details': result.get('details', {}),
-            })
-            print(f'[大盘预警] 风险评分 {risk_score} >= {MARKET_ALERT_RISK_THRESHOLD}，已保存预警')
+        save_market_alert({
+            'date': date.today().isoformat(),
+            'riskScore': risk_score,
+            'predictStatus': predict_status,
+            # 推送判定只认这个字段，前端不再用 riskScore>=40 反推（那会把低分快照误当预警）
+            'alert': is_alert,
+            'prediction': result.get('prediction', {}) if is_alert else {},
+            'signals': result.get('signals', {}),
+            'details': result.get('details', {}),
+        })
+        if is_alert:
+            print(f'[大盘预警] 风险评分 {risk_score} >= {MARKET_ALERT_RISK_THRESHOLD}，'
+                  f'快照已更新（alert=on，可弹预警）')
         else:
-            print(f'[大盘预警] 风险评分 {risk_score} < {MARKET_ALERT_RISK_THRESHOLD}，暂无预警')
+            print(f'[大盘预警] 风险评分 {risk_score}，快照已更新（alert=off，不弹预警）')
     except Exception as e:
         print(f'[大盘预警] 定时扫描失败: {e}')
