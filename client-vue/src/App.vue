@@ -411,20 +411,23 @@
       const result = await apiFetch('/api/market-alert')
       if (!result.success || !result.data) return
       const alert = result.data
+      // 2026-12-04：后端现在每次扫描都写真实快照，`alert` 才是"这次是否达预警阈值"的
+      // 唯一判据。不再拿 riskScore>=40 前端反推——低风险快照也带评分，反推会把刚回落的
+      // 盘面误当预警。无 alert 字段的旧文件（还没被新扫描覆盖）沿用旧判据兼容。
+      const shouldAlert = alert.alert === undefined ? alert.riskScore >= 40 : !!alert.alert
+      if (!shouldAlert) return
       // 同一天只推送一次
       if (alert.date === _lastAlertDate.value) return
-      if (alert.riskScore >= 40) {
-        _lastAlertDate.value = alert.date
-        const pred = alert.prediction || {}
-        const msg = `${pred.title || '大盘风险预警'} (风险评分${alert.riskScore}) ${pred.action || ''}`
-        // 过期的快照与非交易时段：不弹，只留在页面里
-        if (alert.date !== _todayStr()) return
-        if (!isOrderableNow()) return
-        const type = alert.riskScore >= 60 ? 'error' : 'warning'
-        // 3 秒：这是每天一次的提醒，不是需要读完的正文 —— 详细内容在收评/行动台里都有。
-        // 原先写 8000，手机上悬浮在页面顶部会把「行动台」标题和第一张卡压住太久（2026-10-13 反馈）。
-        showNotification(msg, type, 3000)
-      }
+      _lastAlertDate.value = alert.date
+      const pred = alert.prediction || {}
+      const msg = `${pred.title || '大盘风险预警'} (风险评分${alert.riskScore}) ${pred.action || ''}`
+      // 过期的快照与非交易时段：不弹，只留在页面里
+      if (alert.date !== _todayStr()) return
+      if (!isOrderableNow()) return
+      const type = alert.riskScore >= 60 ? 'error' : 'warning'
+      // 3 秒：这是每天一次的提醒，不是需要读完的正文 —— 详细内容在收评/行动台里都有。
+      // 原先写 8000，手机上悬浮在页面顶部会把「行动台」标题和第一张卡压住太久（2026-10-13 反馈）。
+      showNotification(msg, type, 3000)
     } catch (e) {
       /* 静默失败 */
     }
