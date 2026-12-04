@@ -591,26 +591,54 @@ async def predict_market_risk() -> Dict:
     return result
 
 
+def _in_market_hours(now: Optional[datetime] = None) -> bool:
+    """交易时段判据，与 predict_market_risk 内嵌的 is_trading_time 同口径。
+
+    用来守住「盘后不动快照文件」：定时扫描的 5 个时刻本来都在盘中，但手工/自测
+    若在盘后调用本任务，predict_market_risk 会返回 riskScore=0 的休市降级值，
+    写进去就把收盘前最后一次真实快照冲掉了（2026-12-04 实际踩过一次）。
+    """
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    h, m = now.hour, now.minute
+    return ((h == 9 and m >= 30) or h == 10 or (h == 11 and m < 30)
+            or h == 13 or h == 14 or (h == 15 and m == 0))
+
+
 async def run_scheduled_market_alert():
-    """定时任务：自动扫描大盘风险并保存预警（供前端轮询推送）"""
+    """盘中扫描 → 写真实快照；弹窗提醒仍只在达阈值时发。
+
+    2026-12-04 定稿口径（用户原话：「盘中实时更新，盘后显示收盘前的不就行了」）：
+      - 盘中每次扫描（09:35/10:00/10:30/13:05/14:00）都把真实评分/时刻写进文件，
+        所以 14:00 的回落值会盖掉 10:30 的高分，页面显示的就是**收盘前最后一次**；
+      - 盘后/周末不跑、一个字都不写（`_in_market_hours` 闸），文件自然停在那次；
+      - 诊断结果里带 `alert` 字段（该次是否达阈值），前端弹窗只看它 —— 低风险
+        不弹「风险 25」这种没意义的窗，但数据照写、页面照显示。
+    """
+    if not _in_market_hours():
+        print('[大盘预警] 非交易时段，不扫描也不写快照（保留收盘前最后一次）')
+        return
     try:
         print('[大盘预警] 定时扫描开始...')
         result = await predict_market_risk()
         risk_score = result.get('riskScore', 0)
         predict_status = result.get('predictStatus', 'safe')
+        is_alert = risk_score >= MARKET_ALERT_RISK_THRESHOLD and predict_status != 'safe'
 
-        # 风险评分 >= 阈值时保存预警
-        if risk_score >= MARKET_ALERT_RISK_THRESHOLD and predict_status != 'safe':
-            save_market_alert({
-                'date': date.today().isoformat(),
-                'riskScore': risk_score,
-                'predictStatus': predict_status,
-                'prediction': result.get('prediction', {}),
-                'signals': result.get('signals', {}),
-                'details': result.get('details', {}),
-            })
-            print(f'[大盘预警] 风险评分 {risk_score} >= {MARKET_ALERT_RISK_THRESHOLD}，已保存预警')
+        save_market_alert({
+            'date': date.today().isoformat(),
+            'riskScore': risk_score,
+            'predictStatus': predict_status,
+            'alert': is_alert,
+            'prediction': result.get('prediction', {}) if is_alert else {},
+            'signals': result.get('signals', {}),
+            'details': result.get('details', {}),
+        })
+        if is_alert:
+            print(f'[大盘预警] 风险评分 {risk_score} >= {MARKET_ALERT_RISK_THRESHOLD}，'
+                  f'快照已更新（alert=on，可弹提醒）')
         else:
-            print(f'[大盘预警] 风险评分 {risk_score} < {MARKET_ALERT_RISK_THRESHOLD}，暂无预警')
+            print(f'[大盘预警] 风险评分 {risk_score}，快照已更新（alert=off，不弹提醒）')
     except Exception as e:
         print(f'[大盘预警] 定时扫描失败: {e}')
