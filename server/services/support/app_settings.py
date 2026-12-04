@@ -519,6 +519,46 @@ SPEC: List[Dict[str, Any]] = [
         'impact': None,
     },
     {
+        'key': 'dragon_shadow_backfill_enabled', 'cfg': 'DRAGON_SHADOW_BACKFILL_ENABLED',
+        'kind': 'bool',
+        'label': '龙头影子臂·前向成交回填（每天定时）', 'group': '运维与自愈', 'live': True,
+        'note': '只补 dragon_shadow 的九列空值（幂等、只碰 fill_price IS NULL），'
+                '不改评分/门槛/推送。关掉＝回到"只在手工跑脚本"，已回填的行不动。'
+                '开关在 job 每次执行时现读，当天改当天生效',
+        'impact': None,
+    },
+    {
+        'key': 'dragon_shadow_backfill_time', 'cfg': 'DRAGON_SHADOW_BACKFILL_TIME',
+        'kind': 'enum',
+        'label': '龙头影子回填时刻', 'group': '运维与自愈', 'live': False,
+        'options': [{'value': '20:30', 'label': '20:30'},
+                    {'value': '20:50', 'label': '20:50（默认，日K最后一批 20:15 之后）'},
+                    {'value': '21:10', 'label': '21:10'},
+                    {'value': '22:00', 'label': '22:00'}],
+        'note': '回填要读 T+1 开盘价，必须晚于日K最后一批同步 20:15；'
+                '排在竞价低吸 20:40、推送闸门 20:45 之后，各写各的表不抢写锁。'
+                '**改完要重启后端才生效**（调度表在启动时注册一次，不重建）',
+        'impact': None,
+    },
+    {
+        'key': 'dragon_shadow_backfill_weekdays_only', 'cfg': 'DRAGON_SHADOW_BACKFILL_WEEKDAYS_ONLY',
+        'kind': 'bool',
+        'label': '回填只在交易日跑', 'group': '运维与自愈', 'live': True,
+        'note': '默认关。脚本按 (日,票) 幂等，让周末/假日也跑一遍能把漏掉的那天补回来；'
+                '打开后漏跑一天就永久缺一天（只有下个交易日之后的 job 才可能补，'
+                '但脚本本身仍会补历史 NULL，只是没机会在周末触发）。',
+        'impact': None,
+    },
+    {
+        'key': 'dragon_shadow_backfill_notify_on_fail', 'cfg': 'DRAGON_SHADOW_BACKFILL_NOTIFY_ON_FAIL',
+        'kind': 'bool',
+        'label': '回填失败时推企微告警', 'group': '运维与自愈', 'live': True,
+        'note': '默认关：这是只记录类影子，失败只写日志（analysis_out/dragon_shadow_backfill.log）。'
+                '运维告警每天只有 2 次额度，默认不让它挤掉锁库/探活这类真故障；'
+                '确需盯回填可打开，仍受 alert_throttle 限额',
+        'impact': None,
+    },
+    {
         'key': 'eval_lab_enabled', 'cfg': 'EVAL_LAB_ENABLED', 'kind': 'bool',
         'label': '每周六跑因子体检（08:30）', 'group': '策略快照', 'live': True,
         'note': '本地日K上算 20 日反转/低波/缩量/60日动量/涨停拥挤度的 IC 与分组超额，'

@@ -50,7 +50,10 @@ from app.config import (AUCTION_DIP_SHADOW_ENABLED, AUCTION_DIP_MORNING_TIME,
                         AUCTION_DIP_RETRY_TIME, AUCTION_DIP_EVENING_TIME)
 from app.config import PUSH_GATE_SHADOW_ENABLED, PUSH_GATE_SHADOW_EVENING_TIME
 # 龙头影子臂·前向成交回填（2026-12-03 接调度；此前脚本写好了却没人定期跑）
-from app.config import DRAGON_SHADOW_BACKFILL_ENABLED, DRAGON_SHADOW_BACKFILL_TIME
+# 2026-12-04：四项口径/开关已注册到配置页「运维 → 口径与开关」，cfg 常量只是默认值兜底
+from app.config import (DRAGON_SHADOW_BACKFILL_ENABLED, DRAGON_SHADOW_BACKFILL_TIME,
+                        DRAGON_SHADOW_BACKFILL_WEEKDAYS_ONLY,
+                        DRAGON_SHADOW_BACKFILL_NOTIFY_ON_FAIL)
 from app.config import MINUTE5_FORWARD_ENABLED, MINUTE5_FORWARD_TIME
 # 盘中龙头通道（2026-11-01）：默认关，影子期只落库不推送
 from app.config import (INTRADAY_DRAGON_ENABLED, INTRADAY_DRAGON_START,
@@ -95,6 +98,20 @@ def _today_is_trading() -> bool:
     today = datetime.now().date()
     ok = is_trading_day(today)
     return ok
+
+
+def _dragon_backfill_setting(key: str, default):
+    """读配置页「运维 → 口径与开关」的覆盖值；读不到就回落到 cfg 常量。
+
+    `app_settings.value()` 自己已经会回落到 SPEC 里登记的 cfg 默认值，这里再包一层
+    try 是给"配置表还没建好/自测里没装配置模块"这种场合兜底——调度注册不能因为
+    一次配置读取失败就整条链起不来。
+    """
+    try:
+        from services.support.app_settings import value as _value
+        return _value(key)
+    except Exception:
+        return default
 
 
 def _generate_interval_times(start_hhmm: str, end_hhmm: str, interval_min: int) -> list:
@@ -1234,9 +1251,20 @@ def run_scheduler(register_only: bool = False):
         各写各的表不抢写锁。**不按交易日守卫**——漏跑一天就让它在周末自己补回来，
         脚本本身幂等，重复跑不会翻倍。
 
-        失败**只写日志、不推企微**：这是只记录类影子，而运维告警每天只有 2 次额度
+        失败**默认只写日志、不推企微**：这是只记录类影子，而运维告警每天只有 2 次额度
         （`alert_throttle.HARD_DAILY_LIMIT`），被它占掉会挤掉锁库/探活这类真故障。
+
+        12-04：上面三条口径与总开关都可在配置页「运维 → 口径与开关」改，cfg 常量
+        只作默认值兜底。开关与两条口径 job 执行时现读；**时刻重启才生效**（调度表
+        在启动时注册一次，不重建）。
         """
+        if not _dragon_backfill_setting('dragon_shadow_backfill_enabled',
+                                        DRAGON_SHADOW_BACKFILL_ENABLED):
+            return
+        if (_dragon_backfill_setting('dragon_shadow_backfill_weekdays_only',
+                                     DRAGON_SHADOW_BACKFILL_WEEKDAYS_ONLY)
+                and not _today_is_trading()):
+            return
         import subprocess, sys
         server_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         script = os.path.join(server_dir, 'scripts', 'dragon_shadow_forward_backfill.py')
@@ -1260,9 +1288,23 @@ def run_scheduler(register_only: bool = False):
                 if rc == 0:
                     return
                 print(f'[定时任务 {datetime.now():%H:%M:%S}] 龙头影子回填子进程退出码={rc}'
-                      f'（只记日志不推企微，详见 analysis_out/dragon_shadow_backfill.log）')
+                      f'（详见 analysis_out/dragon_shadow_backfill.log）')
+                if not _dragon_backfill_setting('dragon_shadow_backfill_notify_on_fail',
+                                                DRAGON_SHADOW_BACKFILL_NOTIFY_ON_FAIL):
+                    return
+                try:
+                    from services.ops.alert_throttle import push_non_stock_alert
+                    push_non_stock_alert(
+                        f'[龙头影子回填异常] 子进程退出码={rc}\n'
+                        f'日志 analysis_out/dragon_shadow_backfill.log',
+                        source='dragon_shadow_backfill')
+                except Exception as e:
+                    print(f'[定时任务] 龙头影子回填退出码告警失败: {type(e).__name__}: {e}')
 
-            threading.Thread(target=lambda: (_p.wait(), _on_exit(_p.returncode)),
+            # 2026-12-04：这里原先写的是 `lambda: (_p.wait(), _on_exit(_p.returncode))`，
+            # 但 `_p` 只是 `_on_exit` 的形参名，不在本层作用域 —— 线程一跑就 NameError，
+            # `_on_exit` 从未执行过，退出码日志和失败告警全是死代码。绑成 lambda 默认参数。
+            threading.Thread(target=lambda _p=p: (_p.wait(), _on_exit(_p.returncode)),
                              daemon=True, name='dragon-shadow-backfill-exit-watch').start()
             print(f'[定时任务 {datetime.now():%H:%M:%S}] 龙头影子回填已拉起'
                   f'（pid {p.pid}，日志 analysis_out/dragon_shadow_backfill.log）')
@@ -1841,8 +1883,14 @@ def run_scheduler(register_only: bool = False):
     # 龙头影子臂·前向成交回填（2026-12-03 接调度）：20:50 补"触发后下一根分钟 bar 成交
     # + T+1 开盘卖"九列。**不包 _warp_trading_only**——漏跑的日子要让它在周末自己补回来，
     # 脚本幂等、重复跑不翻倍。只写 dragon_shadow 旁路列，不改线上动作。
-    if DRAGON_SHADOW_BACKFILL_ENABLED:
-        schedule.every().day.at(DRAGON_SHADOW_BACKFILL_TIME).do(job_dragon_shadow_backfill)
+    # 开关与时刻从配置页「运维 → 口径与开关」读（cfg 常量只是兜底）；
+    # 时刻在启动时注册一次，改完要重启——这条写在配置页 note 里，别让人以为 live。
+    _backfill_on = _dragon_backfill_setting('dragon_shadow_backfill_enabled',
+                                            DRAGON_SHADOW_BACKFILL_ENABLED)
+    _backfill_time = _dragon_backfill_setting('dragon_shadow_backfill_time',
+                                              DRAGON_SHADOW_BACKFILL_TIME)
+    if _backfill_on:
+        schedule.every().day.at(_backfill_time).do(job_dragon_shadow_backfill)
 
     # 收盘后 5 分钟线前向采集（2026-10-22，默认关）：只采当天推荐/持仓/海选池活跃票，
     # 15:05 跑完不耽误 15:10 收评；替代已被 baostock 判黑卡住的逐只分钟线
@@ -2006,9 +2054,10 @@ def run_scheduler(register_only: bool = False):
     print(f'[定时任务]   - {PUSH_GATE_SHADOW_EVENING_TIME}: 推送超价闸门影子回填（按推送价买→次日开盘卖'
           f'毛/净腿，历史缺行自愈；只记录不拦推送，'
           f'{"已启用" if PUSH_GATE_SHADOW_ENABLED else "默认关"}）')
-    print(f'[定时任务]   - {DRAGON_SHADOW_BACKFILL_TIME}: 龙头影子臂前向成交回填'
+    print(f'[定时任务]   - {_backfill_time}: 龙头影子臂前向成交回填'
           f'（下一根分钟bar成交→T+1开盘卖，只补 fill_price IS NULL 的九列；'
-          f'{"已启用" if DRAGON_SHADOW_BACKFILL_ENABLED else "默认关"}）')
+          f'{"已启用" if _backfill_on else "默认关"}，'
+          f'开关/时刻见配置页「运维 → 口径与开关」）')
     print(f'[定时任务]   - {MINUTE5_FORWARD_TIME}: 5分钟线前向采集（活跃票，落 minute_5m；'
           f'{"已启用" if MINUTE5_FORWARD_ENABLED else "默认关"}）')
     print(f'[定时任务]   - 每周{"一二三四五六日"[EVAL_LAB_WEEKDAY]} {EVAL_LAB_TIME}: '
