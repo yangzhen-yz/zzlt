@@ -687,6 +687,23 @@ def gen_recommend_reason_server(stock: Dict, score_result: Dict) -> str:
     except Exception:
         pass
 
+    # 信息源（2026-12-05，借鉴股修士 logic+evidence 的写法）：
+    # 只挂系统里真实存在的本地数据，每条判断后面带出处，让人能追溯。
+    # 绝不编造"证券时报/公司公告"这类本系统拿不到的外部依据。
+    try:
+        _val = stock.get('valuation') or {}
+        _pe_pct, _pb_pct = _val.get('pe_pct'), _val.get('pb_pct')
+        if isinstance(_pe_pct, (int, float)) and _pe_pct >= 80 \
+                and isinstance(_pb_pct, (int, float)) and _pb_pct >= 80:
+            reasons.append(f'⚠ PE/PB 均处历史 {_pe_pct:.0f}%/{_pb_pct:.0f}% 分位（估值分位表）')
+        _pl = stock.get('placement_info')
+        if _pl and isinstance(_pl, dict):
+            _title = str(_pl.get('title') or '')
+            if _title:
+                reasons.append(f'近期公告：{_title[:30]}（公告库）')
+    except Exception:
+        pass
+
     if not reasons:
         reasons.append(f'综合评分{score_result.get("total", 0)}分，符合{score_result.get("label", "")}特征')
 

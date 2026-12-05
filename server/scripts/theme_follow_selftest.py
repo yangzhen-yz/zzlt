@@ -152,6 +152,20 @@ def main():
         ck('理由标明 rank1 与加分', '题材链第一' in hit and '+5' in hit, hit[:120])
         ck('未命中不出现题材链字样', '题材链' not in plain, plain[:120])
         ck('命中后不重复兜底理由', '综合评分' not in hit, hit[:120])
+
+        # --- 9. 信息源：只在有真实数据时挂出处，不编造 ---
+        hot = gen_recommend_reason_server(
+            dict(base, valuation={'pe_pct': 92, 'pb_pct': 88}), {'total': 70, 'label': '强势'})
+        ck('估值过热挂分位数与出处', '92' in hot and '估值分位表' in hot, hot[:160])
+        cold = gen_recommend_reason_server(
+            dict(base, valuation={'pe_pct': 30, 'pb_pct': 40}), {'total': 70, 'label': '强势'})
+        ck('估值不过热不误报', '估值分位表' not in cold, cold[:160])
+        ann = gen_recommend_reason_server(
+            dict(base, placement_info={'title': '某科技:股票交易异常波动公告'}),
+            {'total': 70, 'label': '强势'})
+        ck('有公告挂标题与出处', '异常波动公告' in ann and '公告库' in ann, ann[:160])
+        ck('无数据不编造外部依据',
+           all(k not in plain for k in ('证券时报', '公司公告', '公告库', '估值分位表')))
     finally:
         tf.THEME_FOLLOW_ENABLED = old_enabled
         tf.THEME_FOLLOW_BONUS = old_bonus

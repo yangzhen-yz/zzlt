@@ -174,6 +174,19 @@ conn.close()
 app_settings.set_value('snapshot_enabled', True, user='selftest')
 ck(ss.snap_enabled() is True, '改回默认值应删掉覆盖行（等于 config 默认）')
 
+# 决策留痕（2026-12-05）：写一行带 themeFollow 的快照，确认 decision_note 落库
+conn = sqlite3.connect(_TMP)
+ss.ensure_tables(conn)
+_note_s = {'symbol': 'sh600999', 'name': '测试票', 'score': {'total': 75},
+           'themeFollow': {'rank': 1, 'chain': '测试链', 'bonus': 5.0},
+           'zone': {'label': '正常区'}}
+ck(ss.write_snapshot(_payload([_note_s], [_note_s], [_note_s], batch='09:45')) == 1,
+   '带决策备注的快照写入成功')
+_note = conn.execute("SELECT decision_note FROM strategy_snapshot WHERE batch='09:45'").fetchone()
+ck(_note and '测试链' in (_note[0] or ''), '决策备注含题材链名：%s' % _note)
+ck(_note and '进入精选' in (_note[0] or ''), '决策备注含入选说明：%s' % _note)
+conn.close()
+
 print()
 print('全部通过' if not FAILS else f'失败 {len(FAILS)} 项: {FAILS}')
 os.remove(_TMP)
