@@ -16,6 +16,14 @@ _realtime_cache: Dict[str, Tuple[float, str]] = {}
 # 2026-10-23：同花顺热榜备源 120 秒缓存（2026-11-30 起两源并行，不再只在东财为空时用）
 _ths_hot_cache: Dict[str, Tuple[float, list]] = {}
 
+# 2026-12-07：主域名 ifzq.gtimg.cn 被腾讯 WAF 回 501 HTML（非 JSON），K线弹窗全空。
+# 同接口在 web.ifzq 与 proxy.finance.qq.com 上实测 200，按序回退；不动 cfg_api.py，
+# 免得 config_split_selftest 的 TENCENT_KLINE_API 快照漂移。
+_KLINE_FALLBACK_BASES = (
+    'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get',
+    'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get',
+)
+
 
 def merge_hot_sources(em: list, ths: list) -> list:
     """合并东财人气榜与同花顺热榜（2026-11-30 双源并行）。
@@ -1181,19 +1189,29 @@ async def get_kline_data(symbol: str, return_realtime: bool = False):
 
     try:
         if not kline:
-            try:
-                def _fetch_kline():
-                    resp = _sync_get(url)
-                    resp.raise_for_status()
-                    return resp.json()
-                data = await asyncio.to_thread(_fetch_kline)
-                if data.get('data') and data['data'].get(symbol):
-                    kline = data['data'][symbol].get('qfqday', []) or data['data'][symbol].get('day', [])
-                    # 成功拉到足量数据才写缓存，避免脏数据污染
-                    if kline and len(kline) >= 30:
-                        save_kline_cache(symbol, today, kline)
-            except Exception as e:
-                print(f'[K线API请求] {str(e)}')
+            # 主域名被 WAF 限流时回退到另外两个同接口域名（结构完全一致）。
+            # 必须拿到 >=30 根才算成功，避免把 501 HTML 或半截数据当有效结果。
+            urls = (url,) + tuple(
+                f'{base}?param={symbol},day,{start_date},{today},{KLINE_DATA_LIMIT},qfq'
+                for base in _KLINE_FALLBACK_BASES
+            )
+            for u in urls:
+                try:
+                    def _fetch_kline(_u=u):
+                        resp = _sync_get(_u)
+                        resp.raise_for_status()
+                        return resp.json()
+                    data = await asyncio.to_thread(_fetch_kline)
+                    payload = (data.get('data') or {}).get(symbol) or {}
+                    got = payload.get('qfqday', []) or payload.get('day', [])
+                    if got and len(got) >= 30:
+                        kline = got
+                        break
+                except Exception as e:
+                    print(f'[K线API请求] {u.split("?")[0]} {str(e)}')
+            # 成功拉到足量数据才写缓存，避免脏数据污染（原逻辑，回退域名后仍保留）
+            if kline and len(kline) >= 30:
+                save_kline_cache(symbol, today, kline)
 
         if not kline or len(kline) < 30:
             return (None, None) if return_realtime else None
