@@ -11,7 +11,9 @@
   5. 主线影子判据没到时闸门必须拒绝上线，且**不是永远拒绝**（样本够要能 READY）；
   6. **行动台不得再裁字段**：收评 focus_json 里的 `logic` / `reason` / `auctionGuard`
      必须透传到「明日计划」卡片；「可介入」卡片复用同一套聚合但不得覆盖已有的
-     字符串 `logic`（评分理由）。
+     字符串 `logic`（评分理由）；
+  7. **股票筛选页也复用同一套逻辑卡**：`scan.py` 必须挂 `themeLogic` 且前端
+     `TabScan.vue` 真渲染题材/主线/归因字段，不许退化成「评分依据」面板。
 
 合成数据 + 打桩，不碰生产库、不发网络请求（`_auction_guard` 一律注入 basis，
 `attach_focus_logic` 的三张表读取打桩）。
@@ -349,6 +351,54 @@ check(33, "'deferredBuys': _project_deferred_buys(deferred)" in _ad_src
       and 'logicBrief(d.themeLogic)' in _vue
       and 'deferred-logic' in _vue)
 
-_TOTAL = 33
+# [34] 股票筛选页也要挂同一套逻辑卡：scan.py 必须复用 attach_focus_logic 且写 themeLogic
+_scan_src = open(os.path.join(_SERVER, 'app', 'api', 'routers', 'scan.py'),
+                 encoding='utf-8').read()
+check(34, 'attach_focus_logic' in _scan_src
+      and "out_key='themeLogic'" in _scan_src
+      and "code_key='symbol'" in _scan_src
+      and "pct_key='changePercent'" in _scan_src
+      and 'asyncio.to_thread' in _scan_src)
+
+# [35] 前端筛选页展开面板必须真渲染题材字段，不能退化成「评分依据」面板
+_scan_vue = open(os.path.join(os.path.dirname(_SERVER), 'client-vue', 'src',
+                              'components', 'tabs', 'TabScan.vue'),
+                 encoding='utf-8').read()
+check(35, 'r.themeLogic?.chainText' in _scan_vue
+      and 'r.themeLogic?.poolText' in _scan_vue
+      and 'r.themeLogic?.upReason' in _scan_vue
+      and 'logicBrief(r.themeLogic)' in _scan_vue
+      and '不构成买入背书' in _scan_vue
+      and '评分与执行依据（非买入理由）' in _scan_vue)
+
+# [36] 旧扫描缓存缺 themeLogic 时，前端必须能按需回落取卡（手机端实拍）
+check(36, '@router.get("/api/theme-logic"' in _scan_src
+      and 'ensureLogic' in _scan_vue
+      and '/api/theme-logic' in _scan_vue
+      and 'logicFallback' in _scan_vue)
+
+# [37] 入口必须可发现、可点准：文字按钮 + 名称可点看详情 + 不再整行点击（防误触）
+check(37, 'class="logic-btn"' in _scan_vue
+      and '@click.stop="toggleLogic(r.symbol)"' in _scan_vue
+      and 'class="name-line"' in _scan_vue
+      and '@click.stop="goToQuote(r.symbol)"' in _scan_vue
+      and 'class="scan-howto"' in _scan_vue
+      and 'logic-arrow' not in _scan_vue
+      and 'class="stock-table-row clickable"' not in _scan_vue
+      and 'min-height: 44px' in _scan_vue)
+
+# [38] 收评「明日重点关注」默认折叠，一眼先看到名单；看详情/看K线两动作分开
+_review_vue = open(os.path.join(os.path.dirname(_SERVER), 'client-vue', 'src',
+                                'components', 'tabs', 'TabReview.vue'),
+                   encoding='utf-8').read()
+check(38, 'class="focus-compact"' in _review_vue
+      and '<template v-if="focusOpen[s.code]">' in _review_vue
+      and 'class="focus-detail-toggle"' in _review_vue
+      and 'toggleAllFocus' in _review_vue
+      and 'button.focus-name' in _review_vue
+      and 'class="focus-card" @click="openStockKline(s)"' not in _review_vue
+      and 'min-height: 44px' in _review_vue)
+
+_TOTAL = 38
 assert len(_PASSED) == _TOTAL, f'用例数不对: {len(_PASSED)} != {_TOTAL}'
 print(f'\n=== 全部通过 {len(_PASSED)}/{_TOTAL} ===')

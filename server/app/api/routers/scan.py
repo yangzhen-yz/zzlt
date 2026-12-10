@@ -470,7 +470,19 @@ async def hot_stock_buttons_scan(codes: str = '', force: bool = False, pool_only
             }
             for s in all_results
         ]
-        
+
+        # 2026-12-05：买入逻辑卡（热门链 / 主线 / 四池题材归因 / 板块标签 / 风险）
+        # 与行动台「明日计划」、每日收评共用 services.ops.focus_reasons 同一套聚合，
+        # 纯展示、不进评分/选票/门槛/推送。写到 themeLogic，不覆盖任何已有字符串字段。
+        # 同步读三张 SQLite 表，放 to_thread 避免阻塞事件循环（该接口 30s 轮询）。
+        try:
+            from services.ops.focus_reasons import attach_focus_logic
+            await asyncio.to_thread(
+                attach_focus_logic, response, today_str,
+                code_key='symbol', pct_key='changePercent', out_key='themeLogic')
+        except Exception as e:
+            print(f'[批量扫描] 买入逻辑卡生成失败（不影响名单与评分）: {e}')
+
         print(f'[批量扫描] 完成: {len(response)} 只, 耗时 {(time.time() - t0):.1f}s')
 
         # 2026-08-31 性能优化：写入内存缓存（TTL 45s），下次轮询直接命中
@@ -482,4 +494,30 @@ async def hot_stock_buttons_scan(codes: str = '', force: bool = False, pool_only
     except Exception as error:
         print(f'批量扫描失败: {str(error)}')
         raise HTTPException(status_code=502, detail=f"扫描失败: {str(error)}")
+
+
+@router.get("/api/theme-logic", tags=["股票扫描"])
+async def theme_logic(symbols: str = ''):
+    """按需取题材逻辑卡（2026-12-05）。
+
+    题材/主线/四池归因是日级事实，不该依赖实时扫描响应是否新鲜：
+    手机上若命中旧扫描缓存，行里没有 themeLogic，展开面板就会显示「暂无数据」。
+    前端在展开时若发现缺卡，逐票回落到本接口现取同一套 focus_reasons 聚合。
+    """
+    if not symbols:
+        return {}
+    codes = [c.lower() for c in symbols.split(',')
+             if re.match(r'^(sh|sz)\d{6}$', c.lower())][:100]
+    if not codes:
+        return {}
+    items = [{'symbol': c, 'code': c[2:], 'changePercent': 0} for c in codes]
+    try:
+        from services.ops.focus_reasons import attach_focus_logic
+        await asyncio.to_thread(
+            attach_focus_logic, items, date.today().isoformat(),
+            code_key='symbol', pct_key='changePercent', out_key='themeLogic')
+    except Exception as e:
+        print(f'[题材逻辑卡] 按需生成失败: {e}')
+        return {}
+    return {it['symbol']: it['themeLogic'] for it in items}
 
