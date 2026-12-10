@@ -1540,7 +1540,10 @@ def run_scheduler(register_only: bool = False):
                 except Exception as e:
                     print(f'[定时任务] 备份退出码告警失败: {type(e).__name__}: {e}')
 
-            threading.Thread(target=lambda: (_p.wait(), _on_exit(_p.returncode)),
+            # 2026-12-07：与 1307 行同源缺陷。原先写 `lambda: (_p.wait(), ...)`，
+            # 但 `_p` 只是 `_on_exit` 的形参名，本层作用域里叫 `p` —— 线程一启动就
+            # NameError，`_on_exit` 从未执行，备份失败告警是死代码。绑成默认参数。
+            threading.Thread(target=lambda _p=p: (_p.wait(), _on_exit(_p.returncode)),
                              daemon=True, name='db-backup-exit-watch').start()
             print(f'[定时任务 {datetime.now():%H:%M:%S}] 数据库自动备份已拉起'
                   f'（{mode}，pid {p.pid}，日志 analysis_out/db_backup.log）')
@@ -2071,7 +2074,10 @@ def run_scheduler(register_only: bool = False):
           f'财报季恢复每日）')
     print(f'[定时任务]   - {VALUATION_UPDATE_TIME}: 更新估值分位数据（PE/PB 百分位，'
           f'{"仅交易日——周末没有新收盘价" if SLOW_DATA_VALUATION_TRADING_ONLY else "每日（含周末，改造前行为）"}）')
-    print(f'[定时任务]   - {",".join(SCHEDULE_MARKET_ALERT_TIMES)}: 大盘风险预警自动扫描（仅交易日）')
+    _ma_times = SCHEDULE_MARKET_ALERT_TIMES
+    _ma_desc = (f'{_ma_times[0]}~{_ma_times[-1]} 共 {len(_ma_times)} 次'
+                if len(_ma_times) > 6 else ','.join(_ma_times))
+    print(f'[定时任务]   - {_ma_desc}: 大盘风险预警自动扫描（仅交易日，盘中实时刷新快照）')
     print(f'[定时任务]   - {SMART_MONEY_UPDATE_TIME}: 刷新龙虎榜+北向资金数据（刷新至最近已收盘交易日）')
     if DRAGON_SEAT_ENABLED:
         print(f'[定时任务]   - {",".join(DRAGON_SEAT_TIMES)}: 龙虎榜席位明细落库'

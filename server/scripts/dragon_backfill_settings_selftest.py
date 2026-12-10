@@ -222,6 +222,33 @@ try:
         ck(_kw.get('source') == 'dragon_shadow_backfill',
            f'告警带 source=dragon_shadow_backfill（实得 {_kw.get("source")}）')
         ck('7' in _msg, '告警文案里带退出码 7，排查不用翻日志')
+
+    # ── [5] 同一坑在 job_db_backup 里复发过一次（2026-12-07 实拍：
+    #        03:30 备份线程 NameError: name '_p' is not defined）。
+    #        这里用同一套桩把备份的退出监听路径也真跑一遍，防止再漏。
+    print('[5] job_db_backup 的退出监听线程同样不能引用未绑定的 _p')
+    _bk = SCH._JOB_REGISTRY.get('job_db_backup')
+    ck(_bk is not None, '从 _JOB_REGISTRY 取到备份 job 闭包')
+    if _bk is not None:
+        state['popen'].clear()
+        state['alert'].clear()
+        state['rc'] = 0
+        _bk()
+        ck(len(state['popen']) == 1,
+           f'备份 job 拉起 1 次子进程（实得 {len(state["popen"])} 次）')
+        ck(len(state['alert']) == 0, '备份退出码 0 → 不告警')
+
+        state['popen'].clear()
+        state['alert'].clear()
+        state['rc'] = 5
+        _bk()
+        ck(len(state['alert']) == 1,
+           f'备份退出码非 0 → 推 1 条企微（实得 {len(state["alert"])} 条，'
+           f'0 条说明 _on_exit 又没执行，即 _p 未绑定）')
+        if state['alert']:
+            _msg, _kw = state['alert'][0]
+            ck(_kw.get('source') == 'db_backup_exit',
+               f'备份告警带 source=db_backup_exit（实得 {_kw.get("source")}）')
 finally:
     subprocess.Popen = _orig_popen
     threading.Thread = _orig_thread

@@ -16,8 +16,24 @@ _ALERT_FILE = os.path.join(
     'data', 'market_alert.json')
 
 def save_market_alert(alert_data: Dict):
-    """保存最新大盘预警到文件（供前端轮询）"""
+    """保存最新大盘预警到文件（供前端轮询）
+
+    2026-12-07 防误写闸：`predict_market_risk()` 在非交易时段会提前返回「休市壳」
+    （riskScore 0 / signals {} / title「当前非交易时间」）。定时入口
+    `run_scheduled_market_alert` 本来就被 `_in_market_hours()` 挡在盘外，所以正常
+    路径不会写出这种壳；但**手工**调 `predict_market_risk()` 再 `save_market_alert()`
+    就会把盘中最后一次真实快照覆盖成壳（当天 15:15 就发生过一次，行动台当晚显示
+    「非交易时间/正常操作」，把当日「危险 45」抹掉）。
+    这里拒绝「同日已有带信号快照 → 新数据无信号」的覆盖，只打日志、不抛异常。
+    """
     try:
+        if not (alert_data.get('signals') or {}):
+            old = load_market_alert() or {}
+            if old.get('signals') and old.get('date') == alert_data.get('date'):
+                print('[大盘预警] 拒绝覆盖：新快照无信号（休市壳），'
+                      f"保留 {old.get('date')} 盘中最后一次真实快照"
+                      f"（评分 {old.get('riskScore')}）")
+                return
         alert_data['savedAt'] = datetime.now().isoformat()
         with open(_ALERT_FILE, 'w', encoding='utf-8') as f:
             json.dump(alert_data, f, ensure_ascii=False)
