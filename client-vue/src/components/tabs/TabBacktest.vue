@@ -299,43 +299,55 @@
             <span>剔除 <b>{{ td.summary.skipped }}</b> 笔</span>
           </div>
 
-          <table class="bt-table bt-td-t">
-            <thead>
-              <tr>
-                <th class="bt-name">买入日</th>
-                <th class="bt-name">卖出日</th>
-                <th class="bt-name">代码</th>
-                <th class="bt-name">名称</th>
-                <th v-if="regime" class="bt-name">档位</th>
-                <th>买价</th>
-                <th>卖价</th>
-                <th>股数</th>
-                <th>成本</th>
-                <th>回款</th>
-                <th>盈亏</th>
-                <th>收益率</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="r in tdRows" :key="r.buyDate + r.symbol">
-                <td class="bt-name">{{ (r.buyDate || '').slice(5) }}</td>
-                <td class="bt-name">{{ (r.sellDate || '').slice(5) }}</td>
-                <td class="bt-name bt-code">{{ r.symbol }}</td>
-                <td class="bt-name">{{ r.name }}</td>
-                <td v-if="regime" class="bt-name">{{ r.regime || '—' }}</td>
-                <td>{{ r.buyPrice.toFixed(2) }}</td>
-                <td>{{ r.sellPrice.toFixed(2) }}</td>
-                <td>{{ r.shares }}</td>
-                <td>{{ fmt(r.cost) }}</td>
-                <td>{{ fmt(r.proceeds) }}</td>
-                <td :class="signCls(r.pnl)">{{ signed(r.pnl) }}</td>
-                <td :class="signCls(r.ret)">{{ pct(r.ret) }}</td>
-              </tr>
-            </tbody>
-          </table>
-          <div v-if="td.rows.length > tdRows.length" class="bt-td-more">
-            <button class="bt-mini" @click="tdLimit += 50">
+          <!-- 桌面端让表格铺满卡片宽度（原来 display:block 的 table 只按内容收缩，
+               1080 卡片右半边全空）；滚动交给外层 div，手机上表格仍有最小宽度、可横向滑。 -->
+          <div class="bt-td-scroll">
+            <table class="bt-table bt-td-t">
+              <thead>
+                <tr>
+                  <th class="bt-name">买入日</th>
+                  <th class="bt-name">卖出日</th>
+                  <th class="bt-name">代码</th>
+                  <th class="bt-name">名称</th>
+                  <th v-if="regime" class="bt-name">档位</th>
+                  <th>买价</th>
+                  <th>卖价</th>
+                  <th>股数</th>
+                  <th>成本</th>
+                  <th>回款</th>
+                  <th>盈亏</th>
+                  <th>收益率</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="r in tdRows" :key="r.buyDate + r.symbol">
+                  <td class="bt-name">{{ (r.buyDate || '').slice(5) }}</td>
+                  <td class="bt-name">{{ (r.sellDate || '').slice(5) }}</td>
+                  <td class="bt-name bt-code">{{ r.symbol }}</td>
+                  <td class="bt-name">{{ r.name }}</td>
+                  <td v-if="regime" class="bt-name">{{ r.regime || '—' }}</td>
+                  <td>{{ r.buyPrice.toFixed(2) }}</td>
+                  <td>{{ r.sellPrice.toFixed(2) }}</td>
+                  <td>{{ r.shares }}</td>
+                  <td>{{ fmt(r.cost) }}</td>
+                  <td>{{ fmt(r.proceeds) }}</td>
+                  <td :class="signCls(r.pnl)">{{ signed(r.pnl) }}</td>
+                  <td :class="signCls(r.ret)">{{ pct(r.ret) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <!-- 2026-12-07 用户反馈「只能一直点再显示50笔，无法回到上一步」：
+               展开后给「上一步」按 50 笔回退；已全部展开时给「收起」回到首屏 15 笔。 -->
+          <div v-if="td.rows.length > 15" class="bt-td-more">
+            <button v-if="tdLimit > 15" class="bt-mini bt-td-back" @click="tdLimitBack">
+              ← 上一步（少 50 笔）
+            </button>
+            <button v-if="td.rows.length > tdRows.length" class="bt-mini" @click="tdLimit += 50">
               再显示 50 笔（已显示 {{ tdRows.length }} / {{ td.rows.length }}）
+            </button>
+            <button v-else-if="tdLimit > 15" class="bt-mini bt-td-back" @click="tdLimit = 15">
+              收起（回到 15 笔）↑
             </button>
           </div>
           <p class="bt-fine">
@@ -804,6 +816,11 @@
   const tdRows = computed(() =>
     ((td.value && td.value.rows) || []).slice().reverse().slice(0, tdLimit.value)
   )
+  // 回退一步：tdLimit 只会是 15 + 50n（加载时重置为 15），所以减 50 一定回到
+  // 上一次真正点过的档位，不会被 rows.length 截断成 49 这种奇怪的中间态。
+  function tdLimitBack() {
+    tdLimit.value = Math.max(15, tdLimit.value - 50)
+  }
   // 带符号的金额：+210 / −143（负数用真减号，和页面其它地方一致）
   const signed = v => {
     const n = Number(v) || 0
@@ -816,7 +833,8 @@
       const d = await apiFetch(
         `/api/recommend-sim-trades?months=${months.value}&mode=${mode}&capital=${capital}` +
           `&regime=${regime.value ? 1 : 0}&strict=${tdStrict.value ? 1 : 0}` +
-          `&window=${useWindow.value ? '14:30-14:57' : ''}`
+          `&window=${useWindow.value ? '14:30-14:57' : ''}`,
+        { timeout: 30000 }   // 与主曲线同一套引擎，冷算同样可能超过默认 10s
       )
       td.value = d.data
       tdLimit.value = 15
@@ -1093,14 +1111,24 @@
     loading.value = withBench ? false : true
     error.value = ''
     try {
-      const d = await apiFetch(
-        `/api/recommend-sim?months=${months.value}&bench=${withBench ? 1 : 0}&regime=${regime.value ? 1 : 0}&strict=1` +
-          `&window=${useWindow.value ? '14:30-14:57' : ''}`
-      )
+      // 2026-12-07 用户截图「回测曲线加载失败：请求超时（10s）」。冷启动实测：
+      // 第一次 /api/recommend-sim 12.97s（第二次命中缓存 0.34s），默认 10s 必挂。
+      // 和 loadExcess 同口径：单独放宽到 30s，超时再自动重试一次（第二次必命中缓存）。
+      const url = `/api/recommend-sim?months=${months.value}&bench=${withBench ? 1 : 0}&regime=${regime.value ? 1 : 0}&strict=1` +
+        `&window=${useWindow.value ? '14:30-14:57' : ''}`
+      let d = null
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          d = await apiFetch(url, { timeout: 30000 })
+          break
+        } catch (e) {
+          if (attempt === 2 || !/超时/.test(e.message || '')) throw e
+        }
+      }
       data.value = d.data
       // 拆批次曲线（上午档/下午档，快照 10-19 起）并进同一组图例；失败不影响主曲线
       try {
-        const bd = await apiFetch(`/api/recommend-sim-batch?months=${months.value}`)
+        const bd = await apiFetch(`/api/recommend-sim-batch?months=${months.value}`, { timeout: 30000 })
         const bc = (bd.data && bd.data.curves) || []
         bc.forEach(c => {
           c.entry = c.side
@@ -1596,33 +1624,84 @@
     display: flex;
     gap: 6px;
   }
+  /* 摘要行：桌面端字号提到 12px、数字等宽，和下面铺满的表对齐成一块；
+     底部分隔线把「汇总结论」与「明细」分开，免得 8 个数字糊成一排。 */
   .bt-td-sum {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px 14px;
-    margin-top: 8px;
-    font-size: 11px;
+    gap: 6px 18px;
+    margin: 8px 0 10px;
+    padding-bottom: 9px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 12px;
     color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
   }
   .bt-td-sum b {
     font-weight: 600;
+    color: var(--text-primary);
+  }
+  /* 2026-12-07 桌面端优化：原来 table 本身 display:block + overflow-x:auto，
+     列宽只按内容收缩，1080 卡片里表格仅占一半、右半边全是空白。
+     改成外层 div 负责横向滚动、table 恢复表格布局并 width:100%，
+     桌面铺满卡片；手机用 min-width 保住可读性、仍可横向滑。 */
+  .bt-td-scroll {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
   }
   .bt-td-t {
-    display: block;
-    overflow-x: auto;
+    display: table;
+    width: 100%;
     white-space: nowrap;
+    font-size: 12px;
   }
   .bt-td-t td,
   .bt-td-t th {
     white-space: nowrap;
+    padding: 6px 9px;
+    font-variant-numeric: tabular-nums;
+  }
+  .bt-td-t th {
+    font-size: 11px;
+    background: var(--bg-hover);
+  }
+  .bt-td-t tbody tr:nth-child(even) {
+    background: var(--bg-tertiary);
   }
   .bt-td-t .bt-code {
     font-variant-numeric: tabular-nums;
     color: var(--text-tertiary);
   }
   .bt-td-more {
-    margin-top: 8px;
-    text-align: center;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+  }
+  .bt-td-more .bt-mini {
+    font-size: 11px;
+    padding: 6px 14px;
+    min-height: 32px;
+    cursor: pointer;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-medium);
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+  .bt-td-more .bt-mini:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent-tertiary);
+    color: var(--accent-primary);
+  }
+  .bt-td-more .bt-mini:active {
+    background: var(--bg-tertiary);
+  }
+  /* 「上一步」别用弱化灰：用户截图反馈「别人还以为不能点击」。
+     用主文字色 + 更深边框 + 500 字重，和右侧「再显示」一样明显是可点的。 */
+  .bt-td-back {
+    color: var(--accent-primary);
+    font-weight: 500;
   }
   .bt-td-skip {
     margin-top: 10px;
@@ -1708,6 +1787,17 @@
   @media (max-width: 760px) {
     .bt-kpis {
       grid-template-columns: repeat(2, 1fr);
+    }
+    /* 手机上表格给最小宽度、由 .bt-td-scroll 横向滑动，别把 12 列挤成竖排 */
+    .bt-td-t {
+      min-width: 780px;
+      font-size: 11px;
+    }
+    /* 展开/回退按钮在手机上给 44px 热区，别再出现「点不准」 */
+    .bt-td-more .bt-mini {
+      min-height: 44px;
+      padding: 10px 16px;
+      font-size: 12px;
     }
     .bt-chart {
       height: 190px;

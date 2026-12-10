@@ -35,15 +35,30 @@
       <div class="scan-stat neutral">观望: {{ scanSummary.neutral }}只</div>
       <div class="scan-stat neutral">共扫描: {{ scanSummary.total }}只</div>
     </div>
+    <!-- 2026-12-05：两个动作写明在表格上方——「点股票名看K线 / 点『逻辑』看买入依据」。
+         小箭头时代没有任何提示，用户既找不到入口，又常误触整行跳详情。 -->
+    <div v-if="scanResults.length" class="scan-howto">
+      <span class="sh-howto-item"><b>点股票名</b> → 看 K 线详情</span>
+      <span class="sh-howto-sep">｜</span>
+      <span class="sh-howto-item"><b>点「逻辑」</b> → 看题材链 / 主线 / 买入依据</span>
+    </div>
     <div v-if="scanResults.length">
       <div class="stock-table">
         <div class="stock-table-header">
           <span>名称</span><span>现价</span><span>涨跌幅</span><span>量比</span><span>换手率</span><span>RPS</span
           ><span>综合评分</span><span>目标价/涨幅</span><span>止损</span><span>风控/估值</span>
         </div>
-        <div v-for="r in pagedResults" :key="r.symbol" class="stock-table-row clickable" @click="goToQuote(r.symbol)">
+        <template v-for="r in pagedResults" :key="r.symbol">
+          <!-- 2026-12-05：取消整行点击（手机上点逻辑按钮常误触跳详情）。
+               看详情 = 点股票名；看买入逻辑 = 点评分格里的文字按钮，两个动作彻底分开。 -->
+          <div class="stock-table-row">
           <span class="name">
-            <span class="name-line">{{ r.name }}</span>
+            <button
+              type="button"
+              class="name-line"
+              @click.stop="goToQuote(r.symbol)"
+              title="点击查看该股K线详情"
+            >{{ r.name }}</button>
             <span
               v-if="mainlineMap[r.symbol]"
               class="mainline-tag"
@@ -89,9 +104,18 @@
             class="score-cell"
             :style="{ color: r.score >= 70 ? 'var(--accent-danger)' : r.score >= 40 ? '#f59e0b' : 'var(--accent-success)' }"
           >
-            {{ r.score }}<br /><span :class="r.score >= 70 ? 'tag-bull' : r.score < 40 ? 'tag-bear' : 'tag-hold'">{{
+            <span class="score-val">{{ r.score }}</span>
+            <br /><span :class="r.score >= 70 ? 'tag-bull' : r.score < 40 ? 'tag-bear' : 'tag-hold'">{{
               r.score >= 70 ? '看涨' : r.score < 40 ? '看跌' : '观望'
             }}</span>
+            <!-- 看买入逻辑：文字按钮 + 足够大的触摸热区，不再用 12px 小箭头（手机上误触跳详情） -->
+            <button
+              type="button"
+              class="logic-btn"
+              @click.stop="toggleLogic(r.symbol)"
+              :title="logicBrief(r.themeLogic) || '展开买入逻辑（题材/主线/归因）'"
+              >{{ logicOpen[r.symbol] ? '收起' : '逻辑' }}{{ logicOpen[r.symbol] ? ' ↑' : ' ↓' }}</button
+            >
           </span>
           <span class="target-cell">
             <template v-if="expectedGain(r) !== null">
@@ -118,7 +142,100 @@
               >估值{{ r.valuation?.pe_pct }}%</span
             >
           </span>
-        </div>
+          </div>
+          <!-- 买入逻辑展开面板：与行动台「明日计划」、每日收评共用 focus_reasons 同一套
+               结构化聚合（themeLogic）——题材/主线/链条/涨停归因优先，评分依据只作次要展示。 -->
+          <div v-if="logicOpen[r.symbol]" class="scan-logic" @click.stop>
+            <div class="dl-head">
+              <span class="dl-tag">买入逻辑</span>
+              <button type="button" class="dl-toggle" @click.stop="toggleLogic(r.symbol)">收起 ↑</button>
+            </div>
+            <div class="dl-full">
+              <div class="dl-row" :class="{ hit: r.themeLogic?.chainHit }">
+                <span>主线/链条</span><b>{{ r.themeLogic?.chainText || '暂无数据' }}</b>
+              </div>
+              <div class="dl-row" v-if="r.themeLogic?.mainlineText">
+                <span>主线判定</span><b>{{ r.themeLogic.mainlineText }}</b>
+              </div>
+              <div class="dl-row" v-if="r.themeLogic?.poolText || r.themeLogic?.themeText">
+                <span>题材/梯队</span><b>{{ r.themeLogic?.poolText }}{{ r.themeLogic?.themeText ? ' · ' + r.themeLogic.themeText : '' }}</b>
+              </div>
+              <div class="dl-row" v-if="r.themeLogic?.upReason">
+                <span>归因原文</span><b>{{ r.themeLogic.upReason }}</b>
+              </div>
+              <div class="dl-plates" v-if="r.themeLogic?.plates?.length">板块标签：{{ r.themeLogic.plates.join(' · ') }}</div>
+              <div class="dl-risk" v-for="(risk, ri) in (r.themeLogic?.risk || [])" :key="ri">⚠ {{ risk }}</div>
+              <div class="dl-gaps" v-if="r.themeLogic?.gaps?.length">
+                数据缺口：{{ r.themeLogic.gaps.join('；') }}（不补 0、不编理由）
+              </div>
+              <div class="dl-dates">
+                数据日期：四池 {{ r.themeLogic?.poolDay || '—' }} · 热门链 {{ r.themeLogic?.chainDay || '—' }} · 主线 {{ r.themeLogic?.mainlineDay || '—' }}
+              </div>
+              <div class="dl-honest">
+                逻辑卡只解释「为什么是它」，不构成买入背书；真·利好（政策/业绩/订单）无结构化数据源，
+                系统只有题材归因，不编利好。
+              </div>
+            </div>
+            <!-- 评分区默认折叠：展开面板第一眼必须是题材/主线/归因，不能再被 15 行策略分淹没 -->
+            <button type="button" class="dl-sub-toggle" @click.stop="toggleSub(r.symbol)">
+              <span>{{ subOpen[r.symbol] ? '收起' : '展开' }} 评分与执行依据（非买入理由）</span>
+              <span>{{ subOpen[r.symbol] ? '↑' : '↓' }}</span>
+            </button>
+            <div v-if="subOpen[r.symbol]" class="sl-body">
+            <div class="sl-row">
+              <span>综合评分</span>
+              <b>{{ r.score }} 分 · {{ r.scoreLabel || getRating(r.score) }} · {{ r.predictDirection === 'bull' ? '看涨' : r.predictDirection === 'bear' ? '看跌' : '观望' }}</b>
+            </div>
+            <div class="sl-row" v-if="r.industryAdjust">
+              <span>行业中性化</span><b>{{ r.industryAdjust > 0 ? '+' : '' }}{{ r.industryAdjust }} 分</b>
+            </div>
+            <div class="sl-row" v-if="r.buySellPoints?.buyLow || r.buySellPoints?.buyHigh">
+              <span>买入区间</span>
+              <b>{{ r.buySellPoints.buyLow ?? '--' }}～{{ r.buySellPoints.buyHigh ?? '--' }}</b>
+            </div>
+            <div class="sl-row" v-if="r.buySellPoints?.limitPrice">
+              <span>追价上限</span><b>{{ r.buySellPoints.limitPrice }}</b>
+            </div>
+            <div class="sl-row" v-if="expectedGain(r) !== null">
+              <span>目标卖点</span>
+              <b>{{ r.buySellPoints.sell }}（预期 +{{ expectedGain(r).toFixed(1) }}%）</b>
+            </div>
+            <div class="sl-row" v-if="r.riskControl?.stop_loss != null && r.riskControl.stop_loss > 0">
+              <span>止损</span>
+              <b>{{ r.riskControl.stop_loss.toFixed(2) }}（-{{ Math.abs(r.riskControl.stop_loss_pct || 0).toFixed(1) }}%）</b>
+            </div>
+            <div class="sl-row" v-if="r.riskControl?.risk_level">
+              <span>风控等级</span><b>{{ riskLabel(r.riskControl.risk_level) }}</b>
+            </div>
+            <div class="sl-row" v-if="r.riskControl?.position_suggest">
+              <span>仓位建议</span><b>{{ r.riskControl.position_suggest }}</b>
+            </div>
+            <div class="sl-row" v-if="r.valuation?.pe_pct != null || r.valuation?.pb_pct != null">
+              <span>估值分位</span>
+              <b>PE {{ r.valuation?.pe_pct ?? '--' }}% / PB {{ r.valuation?.pb_pct ?? '--' }}%{{ r.valuation?.overvalued ? '（偏高）' : '' }}</b>
+            </div>
+            <div class="sl-row" v-if="r.mainInflowRatio != null">
+              <span>主力净流入</span><b>{{ Number(r.mainInflowRatio).toFixed(1) }}%</b>
+            </div>
+            <div class="sl-row" v-if="signalsOf(r).length">
+              <span>盘面信号</span>
+              <b>{{ signalsOf(r).map(s => `${s.k}：${s.tip}`).join('；') }}</b>
+            </div>
+            <div class="sl-row" v-if="r.buySellPoints?.buyTiming?.note">
+              <span>买入时点</span><b>{{ r.buySellPoints.buyTiming.note }}</b>
+            </div>
+            <div class="sl-row" v-if="r.buySellPoints?.buyTiming?.execHint">
+              <span>执行提示</span><b>{{ r.buySellPoints.buyTiming.execHint }}</b>
+            </div>
+            <div class="sl-row" v-if="r.buySellPoints?.buyTiming?.exitNote">
+              <span>出口口径</span><b>{{ r.buySellPoints.buyTiming.exitNote }}</b>
+            </div>
+            <div class="sl-honest">
+              评分依据 ≠ 买入理由：总分 IC≈0.0137 无预测力，纸面胜率 ≠ 可成交净收益；封板票 T 日不追、T+1 条件化竞价单。
+            </div>
+            </div>
+          </div>
+        </template>
       </div>
 
       <!-- 分页控件 -->
@@ -315,6 +432,52 @@
     if (navigateToQuote) navigateToQuote(symbol)
   }
 
+  // 买入逻辑展开（2026-12-05，与行动台明日计划同一套小箭头交互）：
+  // 按 symbol 记录展开态，翻页/刷新扫描后仍保留已展开的票；排序口径完全不动。
+  const logicOpen = ref({})
+  // 题材卡按需兜底（2026-12-05）：手机端可能命中旧扫描缓存，行里没有 themeLogic，
+  // 展开就显示「暂无数据」。展开时若缺卡，逐票回落到 /api/theme-logic 现取同一套日级聚合。
+  const logicFallback = ref({})
+  async function ensureLogic(r) {
+    if (r.themeLogic && r.themeLogic.chainText) return
+    const cached = logicFallback.value[r.symbol]
+    if (cached) {
+      r.themeLogic = cached
+      return
+    }
+    try {
+      const res = await apiFetch(`/api/theme-logic?symbols=${encodeURIComponent(r.symbol)}`)
+      const card = res && res[r.symbol]
+      if (card && card.chainText) {
+        r.themeLogic = card
+        logicFallback.value = { ...logicFallback.value, [r.symbol]: card }
+      }
+    } catch (e) {
+      /* 兜底失败只留「暂无数据」，不影响展开本身 */
+    }
+  }
+  function toggleLogic(symbol) {
+    const next = !logicOpen.value[symbol]
+    logicOpen.value = { ...logicOpen.value, [symbol]: next }
+    if (next) {
+      const row = scanResults.value.find(x => x.symbol === symbol)
+      if (row) ensureLogic(row)
+    }
+  }
+  // 折叠态摘要（与行动台同一口径）：悬停小箭头先看题材/主线，不必展开整卡。
+  function logicBrief(l) {
+    if (!l) return ''
+    return [l.chainText, l.mainlineText, l.poolText, l.themeText]
+      .filter(Boolean)
+      .join(' · ')
+  }
+  // 评分区默认收起（2026-12-05 二次修正）：之前 15 行策略分比题材卡还长，
+  // 用户展开后满屏还是「什么时候买/止损」，看不到题材逻辑。
+  const subOpen = ref({})
+  function toggleSub(symbol) {
+    subOpen.value = { ...subOpen.value, [symbol]: !subOpen.value[symbol] }
+  }
+
   // 涨跌幅（2026-10-23）：字段偶发缺失时显示「—」，不再整行报错；红涨绿跌、平盘灰
   // 2026-10-24：红绿改用语义令牌（CSS 变量在暗色主题自动翻亮色变体）
   function changeColor(v) {
@@ -493,11 +656,49 @@
     color: var(--scan-na-color, #94a3b8);
   }
 
-  /* 主线徽标：进攻主线暖色 / 防守主线冷色 */
-  .name-line {
+  /* 表格上方操作提示：两个动作写明白，不再是「找那个小箭头」 */
+  .scan-howto {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+    margin: 0.35rem 0;
+    padding: 6px 10px;
+    border: 1px solid var(--border-subtle, #e2e8f0);
+    border-radius: var(--radius-sm, 4px);
+    background: var(--bg-tertiary, #f8fafc);
+    color: var(--text-secondary, #475569);
+    font-size: 0.75rem;
+    line-height: 1.5;
+  }
+  .sh-howto-item b {
+    color: var(--accent-info, #2563eb);
+  }
+  .sh-howto-sep {
+    color: var(--text-tertiary, #94a3b8);
+  }
+
+  /* 名称：明确做成可点链接（下划线 + 主色），不再是「整行碰巧能点」 */
+  button.name-line {
     display: inline-block;
     vertical-align: middle;
+    padding: 2px 0;
+    border: none;
+    background: transparent;
+    color: var(--accent-info, #2563eb);
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+    border-bottom: 1px dashed currentColor;
   }
+  button.name-line:hover {
+    border-bottom-style: solid;
+  }
+  :root[data-theme='dark'] button.name-line {
+    color: #93c5fd;
+  }
+
+  /* 主线徽标：进攻主线暖色 / 防守主线冷色 */
   .mainline-tag {
     display: inline-block;
     vertical-align: middle;
@@ -563,6 +764,206 @@
     background: rgba(29, 78, 216, 0.15);
     border-color: rgba(191, 219, 254, 0.3);
   }
+  /* 买入逻辑展开（2026-12-05）：小箭头放在评分格内，面板独占整行，不参与 grid 列 */
+  .score-val {
+    font-weight: 700;
+  }
+  /* 买入逻辑按钮：文字 + 边框 + 底色，触摸热区 44px（手机可点），
+     不再是 12px 的小箭头；与股票名的「看详情」彻底分开。 */
+  .logic-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 28px;
+    margin-top: 3px;
+    padding: 5px 10px;
+    border: 1px solid #93c5fd;
+    border-radius: 4px;
+    background: #eff6ff;
+    color: #1d4ed8;
+    font-size: 0.75rem;
+    font-weight: 700;
+    line-height: 1.2;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .logic-btn:hover {
+    background: #dbeafe;
+  }
+  :root[data-theme='dark'] .logic-btn {
+    border-color: rgba(96, 165, 250, 0.4);
+    background: rgba(30, 58, 138, 0.35);
+    color: #93c5fd;
+  }
+  :root[data-theme='dark'] .logic-btn:hover {
+    background: rgba(30, 58, 138, 0.6);
+  }
+  @media (max-width: 768px) {
+    .logic-btn {
+      min-height: 44px;
+      padding: 8px 14px;
+      font-size: 0.8125rem;
+    }
+  }
+  .scan-logic {
+    /* .stock-table 是普通 block 容器（不是 grid），面板作为行的兄弟节点自然全宽，
+       不要写 grid-column: 1/-1 —— 那在这里是无效声明 */
+    display: block;
+    width: 100%;
+    padding: 0.6rem 0.9rem;
+    margin: -2px 0 4px;
+    border: 1px solid #dbeafe;
+    border-left: 3px solid #3b82f6;
+    border-radius: 0 0 0.375rem 0.375rem;
+    background: #f8fafc;
+    font-size: 0.8125rem;
+    line-height: 1.5;
+  }
+  :root[data-theme='dark'] .scan-logic {
+    border-color: rgba(59, 130, 246, 0.3);
+    border-left-color: #60a5fa;
+    background: rgba(15, 23, 42, 0.6);
+  }
+  /* 买入逻辑卡：与行动台、每日收评同一套 dl-* 语义，题材/主线/归因优先 */
+  .dl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .dl-tag {
+    font-size: 0.6875rem;
+    font-weight: 700;
+    color: #6366f1;
+  }
+  .dl-toggle {
+    flex-shrink: 0;
+    padding: 1px 6px;
+    font-size: 0.6875rem;
+    color: var(--accent-info);
+    background: transparent;
+    border: 1px solid var(--border-medium);
+    border-radius: var(--radius-xs);
+    cursor: pointer;
+  }
+  .dl-full {
+    margin-top: 0.25rem;
+    font-size: 0.6875rem;
+    line-height: 1.55;
+  }
+  .dl-row {
+    display: flex;
+    gap: 6px;
+    align-items: flex-start;
+  }
+  .dl-row + .dl-row {
+    margin-top: 2px;
+  }
+  .dl-row span {
+    flex: 0 0 4.5rem;
+    color: var(--text-tertiary);
+    font-weight: 600;
+  }
+  .dl-row b {
+    flex: 1;
+    font-weight: 500;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+  .dl-row.hit b {
+    color: #6366f1;
+    font-weight: 700;
+  }
+  .dl-plates,
+  .dl-dates,
+  .dl-gaps,
+  .dl-honest {
+    margin-top: 3px;
+    color: var(--text-tertiary);
+    font-size: 0.66rem;
+  }
+  .dl-risk {
+    margin-top: 2px;
+    color: #b45309;
+    font-size: 0.66rem;
+  }
+  .dl-honest {
+    border-top: 1px dashed var(--border-subtle);
+    padding-top: 3px;
+  }
+  .dl-sub-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    margin-top: 0.4rem;
+    padding: 0.3rem 0 0;
+    border: none;
+    border-top: 1px dashed var(--border-medium);
+    background: transparent;
+    color: var(--text-tertiary);
+    font-size: 0.7rem;
+    text-align: left;
+    cursor: pointer;
+  }
+  .dl-sub-toggle:hover {
+    color: var(--accent-info);
+  }
+  .sl-body {
+    margin-top: 0.25rem;
+  }
+  .sl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 0.35rem;
+  }
+  .sl-tag {
+    font-weight: 700;
+    color: #1d4ed8;
+  }
+  :root[data-theme='dark'] .sl-tag {
+    color: #93c5fd;
+  }
+  .sl-close {
+    border: none;
+    background: transparent;
+    color: #64748b;
+    font-size: 0.75rem;
+    cursor: pointer;
+  }
+  .sl-close:hover {
+    color: #2563eb;
+  }
+  .sl-row {
+    display: flex;
+    gap: 0.6rem;
+    padding: 1px 0;
+  }
+  .sl-row > span:first-child {
+    flex: 0 0 5.5rem;
+    color: #64748b;
+  }
+  .sl-row b {
+    flex: 1;
+    font-weight: 600;
+    color: #1e293b;
+    overflow-wrap: anywhere;
+  }
+  :root[data-theme='dark'] .sl-row b {
+    color: #e2e8f0;
+  }
+  .sl-honest {
+    margin-top: 0.4rem;
+    padding-top: 0.35rem;
+    border-top: 1px dashed #e2e8f0;
+    color: #64748b;
+    font-size: 0.75rem;
+  }
+  :root[data-theme='dark'] .sl-honest {
+    border-top-color: rgba(148, 163, 184, 0.25);
+  }
+
   /* 2026-10-23：断点从 640 提到 768，接管原先全局 nth-child 藏列的窄屏区间；
      手机/窄窗固定保留 名称/现价/涨跌幅/综合评分 四列，不再把涨跌幅整列藏掉。 */
   @media (max-width: 768px) {

@@ -408,6 +408,11 @@
           <div class="section-title-row">
             <div class="section-title-small">🎯 明日重点关注</div>
             <div class="section-title-actions">
+              <!-- 2026-12-05：默认折叠，先让人一眼看完「推荐了哪几只」；
+                   全局展开/收起方便逐只对比，状态按 日期+code 记，切页不串。 -->
+              <button class="focus-expand-all-btn" @click="toggleAllFocus(review)">
+                {{ allFocusOpen(review) ? '收起全部详情 ↑' : '展开全部详情 ↓' }}
+              </button>
               <button class="focus-hot-all-btn" @click="addAllFocusToHot(review.tomorrowFocus)">
                 ⭐ 全部加入热门查询
               </button>
@@ -439,11 +444,15 @@
             「篮子盈利概率」是纸面历史统计；按真实可成交口径复算，六种买卖组合里五个为负，<b>当前策略期望尚未跑正</b>。下方逻辑卡只解释「为什么是它」，<b>不构成买入背书</b>。
           </div>
           <div class="focus-grid">
-            <div v-for="(s, i) in review.tomorrowFocus" :key="s.code" class="focus-card" @click="openStockKline(s)">
+            <div v-for="(s, i) in review.tomorrowFocus" :key="s.code" class="focus-card">
+              <!-- 2026-12-05 交互重做：不再整卡点击（展开详情时必然误触开K线）。
+                   看K线 = 点股票名；看详情 = 点卡片底部的「展开详情」文字按钮。 -->
               <div class="focus-head">
                 <div class="focus-rank">{{ i + 1 }}</div>
                 <div class="focus-body">
-                  <div class="focus-name">{{ s.name }}</div>
+                  <button type="button" class="focus-name" @click.stop="openStockKline(s)" title="点击查看该股K线">
+                    {{ s.name }}
+                  </button>
                   <div class="focus-code">
                     {{ s.code }}
                     <!-- 当日涨跌幅（2026-10-23）：红涨绿跌。收评落库的 pctChg 优先；
@@ -478,6 +487,20 @@
                   </div>
                 </div>
               </div>
+              <!-- 折叠态摘要：入选依据 + 买入区间 + 题材链，一眼扫完「推荐了哪几只、大概怎么买」 -->
+              <div class="focus-compact" v-if="!focusOpen[s.code]">
+                <span v-if="s.tomorrowPlan && !s.tomorrowPlan.blocked" class="fc-buy">
+                  📋 {{ s.tomorrowPlan.buyLow }}~{{ s.tomorrowPlan.buyHigh }}
+                </span>
+                <span v-if="focusChainText(s)" class="fc-chain">🔗 {{ focusChainText(s) }}</span>
+                <span v-if="s.logic && s.logic.sealed" class="fc-warn">⚠ 今日封板 · T日不追</span>
+              </div>
+              <!-- 展开详情开关：文字按钮 + 大热区（手机 44px），与「点股票名看K线」分开 -->
+              <button type="button" class="focus-detail-toggle" @click.stop="toggleFocusDetail(s.code)">
+                {{ focusOpen[s.code] ? '收起详情 ↑' : '展开详情（题材/计划/买卖点）↓' }}
+              </button>
+
+              <template v-if="focusOpen[s.code]">
               <div class="focus-reason" v-if="s.reason">{{ s.reason }}</div>
               <!-- 买入逻辑卡（2026-11-10）：主线/热门链/题材/四池已落库事实，纯展示，不进评分/选票/推送 -->
               <div v-if="s.logic" class="focus-logic" @click.stop>
@@ -582,8 +605,10 @@
                 </div>
               </div>
 
+              </template>
+
               <!-- 加入实时行情页「热门股票快捷查询」（2026-10-23）：
-                   focus-card 整体点击是开 K 线，按钮必须 @click.stop 阻断冒泡 -->
+                   折叠时也可见，@click.stop 阻断冒泡 -->
               <div class="focus-hot-row" @click.stop>
                 <button
                   class="focus-hot-btn"
@@ -903,6 +928,34 @@
   async function toggleFocusHot(s) {
     if (isInHotCode(s.code)) await removeFocusFromHot(s.code)
     else await addFocusToHot(s)
+  }
+
+  // ===== 明日重点关注：卡片折叠（2026-12-05）=====
+  // 之前每张卡堆 8 个区块（理由/逻辑/时机/计划/竞价分档…），一屏看不到几只票；
+  // 默认全部折叠，先让人一眼看完「推荐了哪几只 + 买入区间 + 题材链」，想看细节点开。
+  // 按 code 记态（同一份收评内唯一），切页/翻历史自然重置。
+  const focusOpen = ref({})
+  function toggleFocusDetail(code) {
+    focusOpen.value = { ...focusOpen.value, [code]: !focusOpen.value[code] }
+  }
+  function allFocusOpen(review) {
+    const list = (review && review.tomorrowFocus) || []
+    return list.length > 0 && list.every(s => !!focusOpen.value[s.code])
+  }
+  function toggleAllFocus(review) {
+    const list = (review && review.tomorrowFocus) || []
+    const next = !allFocusOpen(review)
+    const patch = {}
+    for (const s of list) patch[s.code] = next
+    focusOpen.value = { ...focusOpen.value, ...patch }
+  }
+  // 折叠态的一行摘要：题材链名（去掉「今日热门链：」前缀和括号里的一堆统计）
+  function focusChainText(s) {
+    const t = (s && s.logic && s.logic.chainText) || ''
+    if (!t) return ''
+    const m = t.match(/今日热门链[:：]\s*([^（(]+)/)
+    if (m) return m[1].trim()
+    return t.length > 18 ? t.slice(0, 18) + '…' : t
   }
 
   // ===== 明日关注：当日涨跌幅（2026-10-23 用户要求）=====
@@ -1906,12 +1959,80 @@
     background: var(--bg-tertiary);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
-    cursor: pointer;
     transition: all 0.15s;
   }
+  /* 2026-12-05：不再整卡可点（展开详情必误触开K线）；hover 不再伪装成整卡按钮 */
   .focus-card:hover {
-    border-color: #6366f1;
-    transform: translateY(-1px);
+    border-color: var(--border-medium, #cbd5e1);
+  }
+  /* 折叠态摘要：买入区间 + 题材链 + 封板警示，一眼扫完 */
+  .focus-compact {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    margin-top: 2px;
+    font-size: 0.72rem;
+    line-height: 1.45;
+  }
+  .fc-buy {
+    color: var(--text-secondary);
+    font-family: 'SF Mono', 'JetBrains Mono', monospace;
+  }
+  .fc-chain {
+    color: #6366f1;
+    font-weight: 600;
+  }
+  :root[data-theme='dark'] .fc-chain {
+    color: #a5b4fc;
+  }
+  .fc-warn {
+    color: #b45309;
+  }
+  /* 展开详情开关：文字按钮 + 桌面舒适热区，手机加大到 44px */
+  .focus-detail-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 30px;
+    width: 100%;
+    padding: 5px 10px;
+    border: 1px solid #c7d2fe;
+    border-radius: var(--radius-sm, 4px);
+    background: #eef2ff;
+    color: #4338ca;
+    font-size: 0.72rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .focus-detail-toggle:hover {
+    background: #e0e7ff;
+  }
+  :root[data-theme='dark'] .focus-detail-toggle {
+    border-color: rgba(129, 140, 248, 0.4);
+    background: rgba(49, 46, 129, 0.35);
+    color: #a5b4fc;
+  }
+  .focus-expand-all-btn {
+    padding: 4px 10px;
+    border: 1px solid #c7d2fe;
+    border-radius: var(--radius-sm, 4px);
+    background: #eef2ff;
+    color: #4338ca;
+    font-size: 0.72rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  :root[data-theme='dark'] .focus-expand-all-btn {
+    border-color: rgba(129, 140, 248, 0.4);
+    background: rgba(49, 46, 129, 0.35);
+    color: #a5b4fc;
+  }
+  @media (max-width: 768px) {
+    .focus-detail-toggle {
+      min-height: 44px;
+      font-size: 0.8rem;
+    }
   }
   .focus-head {
     display: flex;
@@ -1935,10 +2056,24 @@
     flex: 1;
     min-width: 0;
   }
-  .focus-name {
+  /* 股票名做成明确可点链接（点它看K线），与「展开详情」按钮分工 */
+  button.focus-name {
+    display: inline-block;
+    padding: 2px 0;
+    border: none;
+    border-bottom: 1px dashed currentColor;
+    background: transparent;
+    font: inherit;
     font-size: 0.85rem;
-    font-weight: 600;
-    color: var(--text-primary);
+    font-weight: 700;
+    color: var(--accent-info, #2563eb);
+    cursor: pointer;
+  }
+  button.focus-name:hover {
+    border-bottom-style: solid;
+  }
+  :root[data-theme='dark'] button.focus-name {
+    color: #93c5fd;
   }
   .focus-code {
     font-size: 0.7rem;
