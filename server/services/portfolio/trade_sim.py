@@ -122,9 +122,15 @@ def _flag(name: str, default: bool) -> bool:
 
 
 def sell_dedupe_flags() -> Dict[str, bool]:
-    """两条开关各管各的：关掉任意一条，那一条的行为逐字节回到改造前。"""
+    """各开关管各的：关掉任意一条，那一条的行为逐字节回到改造前。
+
+    2026-12-11 扩为五条：原两条卖出去重，加上换票三件套（腾位/买入当日去重/先卖后买）。
+    """
     return {'by_day': _flag('sim_sell_dedupe_by_day', True),
-            'expire': _flag('sim_sell_pending_expire', True)}
+            'expire': _flag('sim_sell_pending_expire', True),
+            'replace': _flag('sim_replace_on_diagnosis', True),
+            'buy_by_day': _flag('sim_buy_dedupe_by_day', True),
+            'sell_first': _flag('sim_sell_before_buy', True)}
 
 
 def _sell_keys_today(user_id: int, today: str) -> set:
@@ -162,15 +168,39 @@ def expire_stale_pending_sells(user_id: int, today: Optional[str] = None) -> int
     return n
 
 
-def apply_sell_dedupe(seen: set, user_id: int, today: str, by_day: bool) -> set:
-    """把"全部历史 pending+filled"算出来的去重键，按开关调整成卖出侧当日口径。
+def _buy_keys_today(user_id: int, today: str) -> set:
+    """**当天**的买入去重键（pending + filled），与 _sell_keys_today 对称。
+
+    2026-12-11：买入侧从"全部历史"改为"当日"，否则一只票卖掉后 (sym,buy,src)
+    永久留在键里，就算腾出名额也永远买不回来（换票死锁的第二道锁）。
+    当日口径仍防"generate→execute 自动跑"反复建仓：执行完变 filled 但当天键还在。
+    """
+    conn = get_db_conn()
+    try:
+        rows = conn.execute(
+            "SELECT symbol, source FROM sim_orders WHERE user_id=? AND side='buy' "
+            "AND status IN ('pending','filled') AND substr(created_at,1,10)=?",
+            (user_id, today)).fetchall()
+    finally:
+        conn.close()
+    return {(str(sym or '').lower(), 'buy', src) for sym, src in rows}
+
+
+def apply_sell_dedupe(seen: set, user_id: int, today: str, by_day: bool,
+                      buy_by_day: bool = False) -> set:
+    """把"全部历史 pending+filled"算出来的去重键，按开关调整成当日口径。
 
     单独成一个函数是为了能被自测直接打（generate_proposals 整体会拉实时行情，测不起）。
-    买入侧原样保留：它的 filled 去重是防"generate→execute 自动跑"反复建仓，动它会复活老 bug。
+    两条独立：by_day 管卖出侧，buy_by_day 管买入侧；都关掉 = 逐字节回到改造前。
     """
-    if not by_day:
+    if not by_day and not buy_by_day:
         return seen
-    return {k for k in seen if k[1] != 'sell'} | _sell_keys_today(user_id, today)
+    out = seen
+    if by_day:
+        out = {k for k in out if k[1] != 'sell'} | _sell_keys_today(user_id, today)
+    if buy_by_day:
+        out = {k for k in out if k[1] != 'buy'} | _buy_keys_today(user_id, today)
+    return out
 
 
 async def _quotes(symbols: List[str]) -> Dict[str, Dict]:
@@ -265,35 +295,41 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
     _seen_keys = apply_sell_dedupe(
         {(o.get('symbol', '').lower(), o.get('side'), o.get('source'))
          for o in _load_orders(user_id, status=('pending', 'filled'))},
-        user_id, today, flags['by_day'])
+        user_id, today, flags['by_day'], flags['buy_by_day'])
 
     # 持仓只数上限（用户规则：最多持有 3 只）。加仓已有持仓不计入新增只数。
     held_symbols = set(p['symbol'].lower() for p in positions)
     queued_new = set()
+    # 2026-12-11 换票：诊断先算，当天已生成卖出建议的持仓视为"腾出的名额"，
+    # 不再占 SIM_MAX_HOLD。否则诊断只减半、只数不降，新票永远进不来（实测死锁近一个月）。
+    # 注意这里统计的是"本轮已生成的卖单"，不含历史卖单，避免卖出被拒后名额虚高。
+    exiting_symbols: set = set()
 
     def _cap_reached(sym):
         s = (sym or '').lower()
         if s in held_symbols or s in queued_new:
             return False  # 加仓到已有持仓不增加只数
-        return len(held_symbols | queued_new) >= SIM_MAX_HOLD
+        effective = (held_symbols | queued_new) - (exiting_symbols if flags['replace'] else set())
+        return len(effective) >= SIM_MAX_HOLD
 
     def _mark_queued(sym):
         queued_new.add((sym or '').lower())
 
     def _add(side, sym, name, price, qty, source, reason):
+        """返回是否真的生成了一张 pending 建议（腾位判定要用，别让被拒/去重的单虚占名额）。"""
         nonlocal created, rejected, skipped
         key = ((sym or '').lower(), side, source)
         # 同一 (symbol, 方向, 来源) 的待执行建议已存在 → 跳过，不重复生成
         # （修复：反复点「生成建议」会刷出一模一样的重复单）
         if key in _seen_keys:
             skipped += 1
-            return
+            return False
         _seen_keys.add(key)
         # 买入受「最多持有 N 只」约束
         if side == 'buy' and _cap_reached(sym):
             rejected.append({'symbol': sym, 'side': side,
                              'reason': f'已达最大持仓上限（{SIM_MAX_HOLD}只）'})
-            return
+            return False
         if side == 'buy':
             err = _check_buy(user_id, sym, price, qty, day_start, cash_v, positions, day_start, day_pnl)
         else:
@@ -306,6 +342,7 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
                 (user_id, sym, name, side, price, qty, source, 'rejected', err))
             conn.commit(); conn.close()
             rejected.append({'symbol': sym, 'side': side, 'reason': err})
+            return False
         else:
             conn.execute('''INSERT INTO sim_orders
                 (user_id, symbol, name, side, proposed_price, proposed_qty, source, status, reason)
@@ -315,6 +352,50 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
             created.append({'symbol': sym, 'name': name, 'side': side, 'price': price, 'qty': qty, 'source': source})
             if side == 'buy':
                 _mark_queued(sym)
+            return True
+
+    # -1) 持仓诊断动作（2026-12-11 从原来的第 2 段提前到这里）
+    # 必须先于买入源执行：诊断卖单腾出的名额要在本轮买入生成时就生效，
+    # 否则会出现"卖出腾位、买入仍被上限拦"的时序死锁。
+    if 'diagnosis' in sources and positions:
+        try:
+            from services.pick.recommend_review import get_recent_loser_symbols
+            losers = get_recent_loser_symbols()
+        except Exception:
+            losers = set()
+        market_change = 0.0
+        try:
+            m = (await _quotes(['sh000001'])).get('sh000001')
+            if m:
+                market_change = float(m.get('changePercent') or 0)
+        except Exception:
+            pass
+        for p in positions:
+            q = qmap.get(p['symbol'].lower())
+            # 2026-11-03 修复：diagnose_position 是同步函数且冷缓存单只 ~1.8s，
+            # 直接在 async 里调用会阻塞事件循环（与 get_sim_state 的 _position_advice 不一致）。
+            # 丢线程池跑，避免持仓较多+勾选诊断时把整个服务请求一起卡死。
+            d = await asyncio.to_thread(diagnose_position, p, q, market_change, losers)
+            action = d.get('action')
+            sell_price = round(d.get('price') or 0, 2)
+            # 换票模式下诊断卖出按【清仓】下量：减半卖出票还在，若同时买入新票就会
+            # 突破"最多 3 只"用户规则。清仓才是真腾位，兑现"卖一只换一只"。
+            # 关掉 replace 时逐字节回到原来的减半口径。
+            if action in ('stop_loss', 'take_profit') or (flags['replace'] and action == 'reduce'):
+                sell_qty = p['shares']
+                label = d.get('action_label') or ('减仓回避' if action == 'reduce' else '诊断卖出')
+                detail = d.get('detail', '')
+                suffix = '；换票模式按清仓执行以腾出名额' if flags['replace'] and action == 'reduce' else ''
+                made = _add('sell', p['symbol'], p['name'], sell_price, sell_qty,
+                            'diagnosis', f"诊断动作：{label}（{detail}）{suffix}")
+                # 只有真生成了 pending 卖单才算腾位；被拒/去重跳过的不能虚占名额
+                if made and p['symbol'].lower() not in exiting_symbols:
+                    exiting_symbols.add(p['symbol'].lower())
+            elif action == 'reduce':
+                half = int(p['shares'] / 2 / LOT) * LOT
+                if half > 0:
+                    _add('sell', p['symbol'], p['name'], sell_price, half,
+                         'diagnosis', f"诊断动作：减仓（{d.get('detail','')}）")
 
     # 0) 智能推荐（新增信号源，按系统预期收益由高到低优先；受最多持有 N 只约束）
     if 'recommend' in sources:
@@ -390,36 +471,7 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
             _add('buy', sym, f.get('name', ''), round(price, 2), qty, 'tomorrow_plan',
                  f"收评明日计划：{plan.get('condition','')}")
 
-    # 2) 持仓诊断动作（复用 position.diagnose_position）
-    if 'diagnosis' in sources and positions:
-        try:
-            from services.pick.recommend_review import get_recent_loser_symbols
-            losers = get_recent_loser_symbols()
-        except Exception:
-            losers = set()
-        market_change = 0.0
-        try:
-            m = (await _quotes(['sh000001'])).get('sh000001')
-            if m:
-                market_change = float(m.get('changePercent') or 0)
-        except Exception:
-            pass
-        for p in positions:
-            q = qmap.get(p['symbol'].lower())
-            # 2026-11-03 修复：diagnose_position 是同步函数且冷缓存单只 ~1.8s，
-            # 直接在 async 里调用会阻塞事件循环（与 get_sim_state 的 _position_advice 不一致）。
-            # 丢线程池跑，避免持仓较多+勾选诊断时把整个服务请求一起卡死。
-            d = await asyncio.to_thread(diagnose_position, p, q, market_change, losers)
-            action = d.get('action')
-            if action in ('stop_loss', 'take_profit'):
-                _add('sell', p['symbol'], p['name'], round(d.get('price') or 0, 2), p['shares'],
-                     'diagnosis', f"诊断动作：{d.get('action_label')}（{d.get('detail','')}）")
-            elif action == 'reduce':
-                half = int(p['shares'] / 2 / LOT) * LOT
-                if half > 0:
-                    _add('sell', p['symbol'], p['name'], round(d.get('price') or 0, 2), half,
-                         'diagnosis', f"诊断动作：减仓（{d.get('detail','')}）")
-
+    # 2) 持仓诊断已在买入源之前执行（见上方 -1 段），此处不再重复。
     # 3) 筛选/趋势选中
     if 'screener' in sources and symbols:
         for sym in symbols:
@@ -507,6 +559,13 @@ async def execute_sim(user_id: int) -> Dict:
     qmap = await _quotes([o['symbol'] for o in pending])
     filled, rejected = [], []
 
+    # 2026-12-11 换票：先卖后买。否则同一批里"卖出腾位 + 买入顶替"的买单
+    # 会在旧持仓还没卖掉时被 _check_buy 的资金/单票占比检查挡下，仍换不了票。
+    # 关掉开关 = 逐字节回到按订单 id 撮合的原顺序。
+    flags = sell_dedupe_flags()
+    if flags['sell_first']:
+        pending = sorted(pending, key=lambda o: (0 if o['side'] == 'sell' else 1, o['id']))
+
     for o in pending:
         sym = o['symbol'].lower()
         q = qmap.get(sym)
@@ -523,11 +582,26 @@ async def execute_sim(user_id: int) -> Dict:
             continue
         if o['side'] == 'buy':
             err = _check_buy(user_id, sym, live, o['proposed_qty'], day_start, cash_v, positions, day_start, day_pnl)
+            # 换票护栏：卖单若被拒/ skipped，腾位没有真正发生，买单必须拦下，
+            # 否则"卖 0 买 1"会让持仓超过 SIM_MAX_HOLD。只对新增票生效，加仓不算。
+            if not err and flags['replace'] and not any(p['symbol'].lower() == sym for p in positions):
+                if len(positions) >= SIM_MAX_HOLD:
+                    err = f'腾位卖单未成交，持仓已满（{SIM_MAX_HOLD}只），新票不买'
             if err:
                 _reject(o['id'], user_id, err)
                 rejected.append({'symbol': sym, 'reason': err}); continue
             _fill_buy(user_id, o, live)
             cash_v -= live * o['proposed_qty']
+            # 同步内存快照：同批后续买单的 _check_buy 要看到刚加的仓位与减少的现金。
+            if flags['sell_first']:
+                existing = next((p for p in positions if p['symbol'].lower() == sym), None)
+                if existing:
+                    old_s = existing['shares']
+                    existing['shares'] = old_s + o['proposed_qty']
+                    existing['cost_price'] = (old_s * existing['cost_price'] + o['proposed_qty'] * live) / existing['shares']
+                else:
+                    positions.append({'symbol': sym, 'name': o['name'],
+                                      'shares': o['proposed_qty'], 'cost_price': live, 'buy_date': _today()})
             filled.append({'symbol': sym, 'name': o['name'], 'side': 'buy',
                            'price': live, 'qty': o['proposed_qty']})
         else:
@@ -537,6 +611,13 @@ async def execute_sim(user_id: int) -> Dict:
                 rejected.append({'symbol': sym, 'reason': err}); continue
             _fill_sell(user_id, o, live)
             cash_v += live * o['proposed_qty']
+            # 卖单成交后更新内存快照：减仓减股数，清仓则移除，让同批买单看到腾出的名额。
+            if flags['sell_first']:
+                pos = next((p for p in positions if p['symbol'].lower() == sym), None)
+                if pos:
+                    pos['shares'] -= o['proposed_qty']
+                    if pos['shares'] <= 0:
+                        positions = [p for p in positions if p['symbol'].lower() != sym]
             filled.append({'symbol': sym, 'name': o['name'], 'side': 'sell',
                            'price': live, 'qty': o['proposed_qty']})
 
