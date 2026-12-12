@@ -1317,6 +1317,28 @@ async def auto_generate_recommendations_task(source: str = 'manual'):
         except Exception as e:
             print(f'[智能推荐] 盘前海选池读取失败（不阻塞，退回热搜池）: {e}')
 
+        # 当日强势补充池（2026-12-13）：海选池是 T-1 收盘算的，当天才走强的票
+        # 昨天还不在趋势模板里，09:00 的海选名单里就没有它（12-10 若羽臣/地铁设计
+        # 当天 +6%，但推送池 17 只里没有它们）。这里并入盘中实时筛出的名单，
+        # 只扩入口、不改评分与闸门；13:30/14:05/14:45 三批能直接吃到当天数据。
+        try:
+            from services.pick.intraday_pool import load_today as _intraday_today
+            _ip = _intraday_today()
+            _ip_new = 0
+            for sym in _ip:
+                sym = (sym or '').lower()
+                if not re.match(r'^(sh|sz)\d{6}$', sym):
+                    continue
+                if sym not in codes_list:
+                    codes_list.append(sym)
+                    _ip_new += 1
+                src_map[sym] = f"{src_map.get(sym, '')}+当日强势".lstrip('+')
+            if _ip:
+                print(f'[智能推荐] 当日强势池并入 {len(_ip)} 只（新增 {_ip_new} 只），'
+                      f'扫描宇宙 {len(codes_list)} 只')
+        except Exception as e:
+            print(f'[智能推荐] 当日强势池并入失败（不阻塞）: {type(e).__name__}: {e}')
+
         # 并入趋势扫描结果
         trend_map = _load_trend_score_map()
         before_merge = len(codes_list)
