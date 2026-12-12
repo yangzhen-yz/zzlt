@@ -51,13 +51,19 @@ def flag_path() -> str:
 
 
 def in_trading_window(now: Optional[datetime] = None) -> bool:
-    """与 backend_watchdog.py::in_trading_window 同口径：工作日 09:10～15:10。
+    """与 backend_watchdog.py::in_trading_window 同口径：工作日 09:10～15:10，午休 11:30～13:00 例外。
 
-    盘中看护会保留标志、推迟重启（避免打断 09:45/10:00/13:30/14:05/14:45 批次）。
+    2026-12-11 用户拍板：午休不打断任何推荐批次（09:45/10:00 已过、13:30 未到），
+    允许重启，所以看护在这段时间消费标志。其余边界逐字节不变。
     允许传 now 是为了自测能覆盖边界，不需要 freeze 时间。
     """
     lt = (now or datetime.now()).timetuple()
-    return lt.tm_wday < 5 and 910 <= lt.tm_hour * 100 + lt.tm_min <= 1510
+    if lt.tm_wday >= 5:
+        return False
+    hhmm = lt.tm_hour * 100 + lt.tm_min
+    if 1130 <= hhmm < 1300:
+        return False
+    return 910 <= hhmm <= 1510
 
 
 def _read_flag() -> Optional[Dict[str, Any]]:
