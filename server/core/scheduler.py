@@ -2,7 +2,7 @@
 import asyncio, os, schedule, time, threading
 from datetime import datetime, timedelta
 
-from app.config import (SCHEDULE_UPDATE_HOT_SEARCH_TIMES, SCHEDULE_MA10_CHECK_TIME, SCHEDULE_DAILY_REVIEW_TIME, SCHEDULE_BACKTEST_TIME, SCHEDULE_RECOMMENDATION_TIMES, SCHEDULE_PRE_CLOSE_SNAPSHOT_TIME, RECOMMEND_REVIEW_TIME, SCHEDULE_TREND_SCAN_INTERVAL_MIN, SCHEDULE_TREND_SCAN_START, SCHEDULE_TREND_SCAN_END, SCHEDULE_TREND_BACKTEST_TIME, SHAREHOLDER_UPDATE_TIME, FUNDAMENTAL_UPDATE_TIME, VALUATION_UPDATE_TIME, SCHEDULE_MARKET_ALERT_TIMES, SMART_MONEY_UPDATE_TIME, WECOM_PUSH_INTERVAL_SEC, REC_SIM_DAILY_TIME, SHADOW_EVAL_TIME, SHADOW_EVAL_MIN_DAYS, WECOM_PUSH_START, WECOM_PUSH_END, WECOM_PUSH_DAILY_LIMIT, WECOM_PUSH_PREVIEW_TIME, KLINE_HISTORY_SYNC_TIME, KLINE_HISTORY_SYNC_TIMES, KLINE_HISTORY_SYNC_LAST,
+from app.config import (SCHEDULE_UPDATE_HOT_SEARCH_TIMES, SCHEDULE_MA10_CHECK_TIME, SCHEDULE_DAILY_REVIEW_TIME, SCHEDULE_BACKTEST_TIME, SCHEDULE_RECOMMENDATION_TIMES, SCHEDULE_PRE_CLOSE_SNAPSHOT_TIME, RECOMMEND_REVIEW_TIME, SCHEDULE_TREND_SCAN_INTERVAL_MIN, SCHEDULE_TREND_SCAN_START, SCHEDULE_TREND_SCAN_END, INTRADAY_POOL_TIMES, INTRADAY_POOL_TOP_N, SCHEDULE_TREND_BACKTEST_TIME, SHAREHOLDER_UPDATE_TIME, FUNDAMENTAL_UPDATE_TIME, VALUATION_UPDATE_TIME, SCHEDULE_MARKET_ALERT_TIMES, SMART_MONEY_UPDATE_TIME, WECOM_PUSH_INTERVAL_SEC, REC_SIM_DAILY_TIME, SHADOW_EVAL_TIME, SHADOW_EVAL_MIN_DAYS, WECOM_PUSH_START, WECOM_PUSH_END, WECOM_PUSH_DAILY_LIMIT, WECOM_PUSH_PREVIEW_TIME, KLINE_HISTORY_SYNC_TIME, KLINE_HISTORY_SYNC_TIMES, KLINE_HISTORY_SYNC_LAST,
                         KLINE_HISTORY_ENABLED, RPS_PERIOD_DAYS,
                         KLINE_RESTATE_TIME, KLINE_RESTATE_LIMIT, ZHABAN_SHADOW_TIME)
 
@@ -1817,6 +1817,19 @@ def run_scheduler(register_only: bool = False):
     # 盘前全市场海选候选池（2026-10-15）：9:00 出池，供 9:45/10:00/13:30/14:05 四次生成共用
     schedule.every().day.at(CANDIDATE_POOL_TIME).do(job_build_candidate_pool)
 
+    # 当日强势补充池（2026-12-13）：海选池是 T-1 收盘算的，当天新走强的票进不来。
+    # 盘中按固定时刻用实时行情重筛一遍，落 intraday_pool_daily，推送链与推荐主链各自并入。
+    # 时刻特意错开推荐批次：09:40 赶在 09:45 前、13:25 赶在 13:30 前、14:00 赶在 14:05 前、
+    # 14:40 赶在 14:45 前；10:10/10:40/11:10 只服务盘中推送（每 60 秒读一次缓存）。
+    def job_refresh_intraday_pool():
+        if not _today_is_trading():
+            return
+        from services.pick.intraday_pool import refresh as _refresh_intraday_pool
+        asyncio.run(_refresh_intraday_pool())
+
+    for _t in INTRADAY_POOL_TIMES:
+        schedule.every().day.at(_t).do(job_refresh_intraday_pool)
+
     # T+1 预案（2026-10-15）：昨天买的今天才能卖，提醒时点放在 9:15 竞价
     schedule.every().day.at(PUSH_T1_PLAN_TIME).do(job_push_t1_plan)
     # 过夜默认出口提醒（2026-11-07，修⑥②）：排在 T+1 预案之后，同一分钟两班各管各的
@@ -2023,6 +2036,9 @@ def run_scheduler(register_only: bool = False):
     print(f'[定时任务]   - {SCHEDULE_MA10_CHECK_TIME}: 检查10日线+连跌天数并清理股票池（仅交易日）')
     print(f'[定时任务]   - {CANDIDATE_POOL_TIME}: 盘前海选候选池（范围：沪深主板、剔除ST，'
           f'上限 {CANDIDATE_POOL_MAX} 只，喂给 {"/".join(SCHEDULE_RECOMMENDATION_TIMES)} 的推荐）')
+    print(f'[定时任务]   - {",".join(INTRADAY_POOL_TIMES)}: 当日强势补充池刷新'
+          f'（实时行情筛涨幅 2.0~9.5%、量比≥1.5，取前 {INTRADAY_POOL_TOP_N} 只，'
+          f'并入推送与推荐扫描）')
     print(f'[定时任务]   - {PUSH_T1_PLAN_TIME}: T+1 可卖预案推送（昨日买入当天卖不掉的票，今天竞价提醒）')
     print(f'[定时任务]   - {PUSH_T1_PLAN_TIME}: 过夜仓"默认出口"提醒（时间止损到期/逼近MA20/'
           f'次日开盘卖基线；开关 overnight_exit_advice_enabled，推送另有 '

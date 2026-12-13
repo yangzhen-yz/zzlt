@@ -359,25 +359,36 @@ def _load_pool_symbols() -> list:
     全塞进去会把腾讯批量接口打爆（今天 13:39 那批推荐就是它连不上而整批失败的）。
     """
     out, seen = [], set()
+    _POOL_PARTS.update({'user': 0, 'cand': 0, 'intraday': 0, 'rec': 0})
 
     def _add(codes):
+        n0 = len(out)
         for c in (codes or []):
             c = (c or '').lower()
             if c and c not in seen:
                 seen.add(c)
                 out.append(c)
+        return len(out) - n0
 
     try:
-        _add(load_user_scan_pool())
+        _POOL_PARTS['user'] = _add(load_user_scan_pool())
     except Exception as e:
         print(f'[推送] 加载用户池失败: {e}')
     if not WECOM_PUSH_SCAN_RECOMMEND_POOL:
         return out
     try:
         from services.pick.candidate_pool import load_pool
-        _add([p.get('symbol') for p in load_pool(limit=push_pool_top_n())])
+        _POOL_PARTS['cand'] = _add([p.get('symbol') for p in load_pool(limit=push_pool_top_n())])
     except Exception as e:
         print(f'[推送] 海选池并入失败（本轮只扫用户池）: {e}')
+    # 当日强势补充池（2026-12-13）：海选池是 T-1 收盘算的，普涨当天的新强势票
+    # 昨天还不在趋势模板里、今天就完全看不见（12-10 若羽臣/地铁设计就是这么漏的）。
+    # 这里只并名单，是否推送仍由评分/量比/涨幅段闸门逐票决定。
+    try:
+        from services.pick.intraday_pool import load_today as _intraday_today
+        _POOL_PARTS['intraday'] = _add(_intraday_today())
+    except Exception as e:
+        print(f'[推送] 当日强势池并入失败（本轮跳过）: {type(e).__name__}: {e}')
     try:
         conn = get_db_conn()
         try:
@@ -387,7 +398,7 @@ def _load_pool_symbols() -> list:
                 (datetime.now().strftime('%Y-%m-%d'), WECOM_PUSH_REC_TOP_N)).fetchall()
         finally:
             conn.close()
-        _add([r[0] for r in rows])
+        _POOL_PARTS['rec'] = _add([r[0] for r in rows])
     except Exception as e:
         print(f'[推送] 当日推荐并入失败: {e}')
     return out
@@ -413,6 +424,9 @@ def _scan_pool() -> list:
 
 # 本轮扫描规模（只给日志看：范围从 8 只扩到 70 只之后，单轮耗时是唯一的负载指标）
 _SCAN_STATS: Dict = {'n': 0, 'sec': 0.0}
+# 池子来源拆分（只给日志看）：用户池 / 海选池 / 当日强势池 / 当日推荐
+# 2026-12-13 加：用户问"普涨怎么没推"，日志必须能直接看出"是池子小还是闸门拦"。
+_POOL_PARTS: Dict = {'user': 0, 'cand': 0, 'intraday': 0, 'rec': 0}
 
 
 def _expected_gain(stock) -> float | None:
@@ -744,7 +758,9 @@ async def push_candidates_task():
 
         if not hits:
             print(f'[推送 {datetime.now():%H:%M:%S}] 无新达标候选（扫描 {len(stocks)} 只；'
-                  f'范围 {_SCAN_STATS["n"]} 只、单轮 {_SCAN_STATS["sec"]}s）')
+                  f'范围 {_SCAN_STATS["n"]} 只、单轮 {_SCAN_STATS["sec"]}s；'
+                  f'池子 自选{_POOL_PARTS["user"]}/海选{_POOL_PARTS["cand"]}/'
+                  f'当日{_POOL_PARTS["intraday"]}/推荐{_POOL_PARTS["rec"]}）')
             return
         if len(hits) > left:
             print(f'[推送] 本轮达标 {len(hits)} 只超剩余额度 {left} 只，只推前 {left} 只')
