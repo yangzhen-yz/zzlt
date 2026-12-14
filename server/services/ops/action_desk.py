@@ -34,6 +34,16 @@ from services.strategy.mainline import (
 from services.ops.theme_index import (
     snapshot as theme_snapshot, peek_auto as peek_theme_auto,
     peek_cached as peek_theme_cached, active_ids as theme_active_ids)
+# 2026-12-14（方案 B）：theme 卡改走 stale-while-revalidate。
+# 起因：下面第 598 行原注释写"调度器盘中每分钟预热，常态命中 60s 缓存"，但**全仓没有分钟级
+# 预热**——只有启动时一次 `_prewarm_misc` + 每天 15:12/15:47 两次 `job_theme_sync` 收盘落库；
+# 而页面 120s 轮询 > theme_index 的 60s TTL ⇒ **每次轮询必然缓存已过期**，每次都冷算
+# （要拉外部行情），2s 预算不够就降级——12-14 实测近 4 万行日志里 81 次顶格超时。
+# 现在：过期立即返旧值、刷新挂后台 task（`services/support/swr.py` 的 async_swr_get），
+# 请求不再付冷算；cold 仍同步算一次，但被下面的 2s 预算兜住、失败回落 peek。
+# 仓是**本模块自己的**（不引 app.api.routes，避免循环导入），与 `/api/theme-index` 那份互不干扰。
+from services.support import swr as _swr
+_THEME_DESK_SWR: dict = {}
 # 财联社题材梯队（2026-10-31，影子）：只展示，不进选股/门槛/推送。
 # 外部接口约 0.6~0.9s，所以常态走内存/落库快照，盘中 60s 缓存、休市 600s。
 from services.ops import cls_pool as cls_ladder_pool
@@ -599,7 +609,10 @@ async def build_action_desk(user_id: int = 1, phase_override: str = '',
     # 三链冷算合计约 0.4~0.6s，给 2 秒预算，超时先拿上一次缓存里最热的链兜底，
     # 挂掉只影响这一张卡。'auto' 由 theme_index 按近 3 日强度选链（链本身来自 hot_chains
     # 每日从财联社板块榜选出的前 3 热门板块）。
-    theme_task = asyncio.ensure_future(theme_snapshot('auto', live=live))
+    theme_task = asyncio.ensure_future(_swr.async_swr_get(
+        _THEME_DESK_SWR, ('auto', bool(live)),
+        lambda: theme_snapshot('auto', live=live),
+        ttl=60, stale_max=3600, label='theme-index-desk', gap=60, max_keys=8))
     # 第七路（2026-10-31）：财联社题材梯队（影子）。外部六路并行约 0.6~0.9s，
     # 盘中 60s / 休市 600s 缓存；超时先拿内存快照，再退到落库数据，都没有就不下发这张卡。
     ladder_task = asyncio.ensure_future(cls_ladder_pool.snapshot(live=live))
@@ -625,9 +638,13 @@ async def build_action_desk(user_id: int = 1, phase_override: str = '',
         quote_map = {}
     if not isinstance(sentiment, dict):
         sentiment = _empty_snapshot('异常')
-    theme = await _guarded(theme_task, 2.0, 'theme', peek_theme_auto() or None)
+    theme, _th_state = await _guarded(theme_task, 2.0, 'theme',
+                                      (peek_theme_auto() or None, 'timeout'))
     if theme is not None and not isinstance(theme, dict):
         theme = None
+    elif isinstance(theme, dict) and _th_state == 'stale':
+        # 诚实标注：这是上一份结果，刷新已在后台 task 里跑（与 /api/theme-index 同口径）
+        theme = {**theme, 'stale': True}
     # 多条链同构下发（只取已缓存的）；前端点 chip 直接换数据，不再发请求。
     # active_ids()：有动态链就是财联社前 3 热门板块，否则退回固定三链。
     theme_cards = [_theme_card(d) for d in

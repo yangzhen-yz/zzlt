@@ -31,6 +31,7 @@
 """
 from typing import Dict, List, Optional
 import json
+from services.support.quiet import swallow as _quiet_swallow
 
 _POOL_LABELS = {
     'up_pool': '涨停池',
@@ -93,7 +94,7 @@ def _pool_data(trade_date: str):
             conn.close()
             latest = (r[0] if r else '') or ''
         except Exception:
-            pass
+            _quiet_swallow('services.ops.focus_reasons', '<module>')
         if latest and latest != day:
             day = latest
             pools = load_cls_pool_daily(day) or {}

@@ -40,6 +40,7 @@ from typing import Dict, List, Optional, Tuple
 import requests
 
 from db.database import get_db_conn, save_cls_pool_daily, load_cls_pool_daily
+from services.support.quiet import swallow as _quiet_swallow
 
 BASE = 'https://x-quote.cls.cn'
 _COMMON = {'app': 'CailianpressWeb', 'os': 'web', 'sv': '8.7.9'}
@@ -288,7 +289,7 @@ def build_ladder(pools: Dict[str, List[Dict]], day: str) -> List[Dict]:
         try:
             limits[str(b.get('secu_name'))] = float(b.get('change') or 0)
         except (TypeError, ValueError):
-            pass
+            _quiet_swallow('services.ops.cls_pool', '<module>')
     # 归因：先用 up_reason 前缀；没有就用板块标签兜底
     groups: Dict[str, List[Dict]] = {}
     for m in members:

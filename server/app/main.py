@@ -26,7 +26,7 @@ except Exception as _e:      # 兜底本身绝不影响启动
     try:
         print(f'[启动] 日志编码兜底未生效（不影响启动）: {type(_e).__name__}: {_e}')
     except Exception:
-        pass
+        _quiet_swallow('app.main', '<module>')
 
 # ── Windows proactor 事件循环的"客户端硬断开"噪声过滤（2026-11-02）────────
 # `server/logs/server_supervised.log` 里 `Exception in callback` 一共 160 条，**100% 是同一个签名**：
@@ -64,7 +64,7 @@ except Exception as _e:
     try:
         print(f'[启动] proactor 噪声过滤未生效（不影响启动）: {type(_e).__name__}: {_e}')
     except Exception:
-        pass
+        _quiet_swallow('app.main', '<module>')
 
 from fastapi import FastAPI, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -411,6 +411,16 @@ async def lifespan(app: FastAPI):
     except Exception as _hl_err:
         print(f'[初始化] HTTP 自愈探活线程没起来（不致命，只是端口在听但 HTTP 不应答时'
               f'没人写重启标志）: {type(_hl_err).__name__}: {_hl_err}')
+    # 事件循环停顿观测（2026-12-14，稳定性 P0 · 只观测）：量"本该 0.5s 回来、实际晚了多久"，
+    # 超阈值就记一行「停顿多久 + 当时调度线程在跑哪个定时 job」。
+    # 12-14 实测 /api/health 被占死 4 次（6~12s）、4/4 紧跟「接口用量落库」，但没有观测证不了因果；
+    # **不动任何 HTTP_LIVENESS_* 阈值**。必须挂在事件循环里（协程），不能放调度线程。
+    try:
+        from services.ops import loop_stall_watch as _lsw
+        _lsw.start()
+    except Exception as _ls_err:
+        print(f'[初始化] 循环停顿观测没起来（不致命，只是循环被占死时日志里不会点名是谁）: '
+              f'{type(_ls_err).__name__}: {_ls_err}')
     yield
 
 app = FastAPI(title="A股行情API", description="东方财富热搜榜、股票行情、K线图、趋势发现", lifespan=lifespan)
@@ -431,6 +441,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, 
 
 # 注册路由
 from app.api.routes import router
+from services.support.quiet import swallow as _quiet_swallow
 app.include_router(router)
 
 @app.get("/eastmoney/{path:path}", tags=["东方财富代理"])
@@ -451,7 +462,7 @@ async def eastmoney_proxy(path: str, request: Request):
     except HTTPException:
         raise
     except Exception:
-        pass
+        _quiet_swallow('app.main', 'eastmoney_proxy')
     query_string = str(request.url.query)
     target_url = f"https://push2delay.eastmoney.com/{path}"
     if query_string:
@@ -482,7 +493,7 @@ async def eastmoney_proxy(path: str, request: Request):
             from services.data import eastmoney_guard
             eastmoney_guard.ok('clist')
         except Exception:
-            pass
+            _quiet_swallow('app.main', 'eastmoney_proxy')
         return Response(
             content=resp.content,
             status_code=resp.status_code,
@@ -493,7 +504,7 @@ async def eastmoney_proxy(path: str, request: Request):
             from services.data import eastmoney_guard
             eastmoney_guard.fail('clist')
         except Exception:
-            pass
+            _quiet_swallow('app.main', 'eastmoney_proxy')
         raise HTTPException(status_code=502, detail=f"代理请求失败: {str(e)}")
 
 

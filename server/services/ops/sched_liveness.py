@@ -57,6 +57,7 @@ from typing import Any, Dict, Optional
 from app.config import (SCHED_CHAIN_CHECK_TIMES, SCHED_HEARTBEAT_STALE_MIN,
                         SCHED_LIVENESS_COOLDOWN_MIN, SCHED_LIVENESS_ENABLED,
                         SCHED_LIVENESS_START_GRACE_MIN, SCHED_LIVENESS_WINDOW)
+from services.support.quiet import swallow as _quiet_swallow
 
 __all__ = ['mark_loop_beat', 'beat_state', 'check_once', 'start_watchdog',
            'stop_watchdog', 'is_enabled']
@@ -90,7 +91,7 @@ def _cfg(key: str, default: Any) -> Any:
             if v is not None:
                 return v
     except Exception:
-        pass
+        _quiet_swallow('services.ops.sched_liveness', '<module>')
     import app.config as _cfg_mod
     return getattr(_cfg_mod, key.upper(), default)
 
@@ -149,7 +150,7 @@ def _count_chain(day: str) -> Dict:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('services.ops.sched_liveness', '<module>')
     return out
 
 
@@ -353,7 +354,7 @@ def _watchdog_loop(interval_sec: int = 60) -> None:
                 print(f'[调度失活] 观察线程本轮异常（不影响下一轮）: {type(e).__name__}: {e}')
                 time.sleep(interval_sec)
             except Exception:
-                pass
+                _quiet_swallow('services.ops.sched_liveness', '<module>')
 
 
 def stop_watchdog() -> bool:

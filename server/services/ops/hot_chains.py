@@ -49,6 +49,7 @@ from db.database import (
 from services.data.fundflow import _BROAD_CONCEPT_BLOCKLIST
 from services.ops import cls_plate
 from services.ops.cls_pool import _norm_symbol
+from services.support.quiet import swallow as _quiet_swallow
 
 # 回滚开关：置 False 即回到三条固定链（theme_index 会自动兜底），不需要改其它文件
 ENABLED = True
@@ -416,7 +417,7 @@ def _latest_amounts(symbols: List[str], day: str) -> Dict[str, float]:
             out[str(sym)] = float(amt or 0)
         conn.close()
     except Exception:
-        pass
+        _quiet_swallow('services.ops.hot_chains', '<module>')
     try:
         conn = get_db_conn()
         pref = sorted({f'sh{s}' if s[0] == '6' else f'sz{s}' for s in pure})
@@ -429,7 +430,7 @@ def _latest_amounts(symbols: List[str], day: str) -> Dict[str, float]:
                 out[key] = float(amt or 0)
         conn.close()
     except Exception:
-        pass
+        _quiet_swallow('services.ops.hot_chains', '<module>')
     return out
 
 
