@@ -39,6 +39,10 @@ from services.data import eastmoney_guard        # noqa: E402
 
 mc.KLINE_HISTORY_DB_PATH = _TMP
 mc._CAP_CACHE = None
+# 2026-12-14：取数主路已换成腾讯批量（market_cap_tencent_selftest 守）。本自测验的是
+# **年龄口径与"最旧优先 + 单轮上限 + 批间复查闸门"**这套调度行为，腾讯批量既不截断也不
+# 分批，会把它们整段跳过 —— 所以这里关掉腾讯主路，守住东财那条路的老口径不被动坏。
+mc.MARKET_CAP_TENCENT_BATCH = False
 TODAY = datetime.now().strftime('%Y-%m-%d')
 OLD = (datetime.now() - timedelta(days=25)).strftime('%Y-%m-%d')
 MID = (datetime.now() - timedelta(days=10)).strftime('%Y-%m-%d')

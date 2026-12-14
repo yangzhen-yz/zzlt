@@ -4,14 +4,21 @@
 把"被做出来"的 K 线当趋势信号很危险。落点覆盖全链路：
 选票（候选池 / 智能推荐 / 趋势扫描 / 策略扫描）+ 同步K线 + 分时线。
 
-数据来源的关键约束（2026-10-16 实测，别再去找批量接口了）：
-  · 东财 clist 批量（push2/push2delay）、ulist.np 批量都不返回市值 —— f116/f117 恒为 '-'/0；
-  · 只有单只 `push2 stock/get` 可靠返回 f116(总市值,元) / f117(流通市值,元) / f84(总股本)。
-  · 2026-11-06 加备源：东财 push2 停调时改走新浪 `Market_Center.getHQNodeData?node=hs_a`
-    （一页 100 只、实测 5578 只 / 56 页，带 mktcap/nmc，**单位是万元**，入库 ×1e4 换回元）。
-    开关 MARKET_CAP_SINA_FALLBACK 关掉 = 完全回到"东财停调就整批跳过"的老行为。
-  所以取数 = 按**可交易范围（主板 + 非ST/退）**的股票清单逐只拉，线程池并发，灌本地表
-  `stock_market_cap`（放 history_kline.db，与 stock_basic_full 同库；盘前 9:00 候选池只读本地表、不外联，
+数据来源（2026-12-14 改，**取数主路已换成腾讯批量**）：
+  · **主路：腾讯 `qt.gtimg.cn/q=` 批量**（`services/data/market_cap_tencent.py`）——一次 500 只、
+    3053 只 7 次请求 1.3 秒、零缺失，idx45=总市值/idx44=流通市值/idx3=现价，顺带用
+    「总市值÷现价」反推总股本。开关 `MARKET_CAP_TENCENT_BATCH`。
+  · 备源一：东财 `clist` 批量（push2/push2delay）、ulist.np 批量**都不返回市值** —— f116/f117
+    恒为 '-'/0（2026-10-16 实测；clist 的市值字段是 f20/f21，但 2026-12-14 复测该域名
+    **间歇性 `RemoteDisconnected`**，同一个 URL 前一次 200、几秒后就断，不能当主路）。
+  · 备源二：单只 `push2 stock/get` 可靠返回 f116(总市值,元) / f117(流通市值,元) / f84(总股本)，
+    但一轮只能刷几十只就被限流 —— 2026-10-16~12-13 一直用它，结果 11-07 那批 3461 只饿了
+    37 天（12-13 只入库 79 只、12-09 只 46 只）。现降为兜底。
+  · 备源三（2026-11-06）：新浪 `Market_Center.getHQNodeData?node=hs_a`（一页 100 只、
+    实测 5578 只 / 56 页，带 mktcap/nmc，**单位是万元**，入库 ×1e4 换回元）。
+    开关 MARKET_CAP_SINA_FALLBACK 关掉 = 回到"东财停调就整批跳过"的老行为。
+  取数范围 = **可交易范围（主板 + 非ST/退）**的股票清单，灌本地表 `stock_market_cap`
+  （放 history_kline.db，与 stock_basic_full 同库；盘前 9:00 候选池只读本地表、不外联，
   守住候选池"网络脆弱窗口不挂外部接口"的硬约束）。
   本地库全量约 5222（含创业板/科创/北证/ST），按 universe 口径刨完只剩约 3000 ——
   创业板/北证/ST 本就被 universe 排除、永不进选票，拉它们的市值是纯浪费，故只拉主板+非ST。
@@ -40,7 +47,8 @@ from typing import Dict, Iterable, List, Optional
 from app.config import (KLINE_HISTORY_DB_PATH, MARKET_CAP_AGE_REFRESH,
                         MARKET_CAP_FILTER_ENABLED, MARKET_CAP_MAX_PER_RUN,
                         MARKET_CAP_REFRESH_AGE_DAYS, MARKET_CAP_REQUEST_DELAY,
-                        MARKET_CAP_WORKERS, MIN_TOTAL_MARKET_CAP)
+                        MARKET_CAP_TENCENT_BATCH, MARKET_CAP_WORKERS,
+                        MIN_TOTAL_MARKET_CAP)
 from datetime import datetime, timedelta
 
 _UT = 'b2884a393a59ad64002292a3e90d46a5'
@@ -55,6 +63,24 @@ _DDL = '''CREATE TABLE IF NOT EXISTS stock_market_cap (
 
 # 进程内缓存：市值一周才刷一次，没必要每次过滤都查库；refresh 后置 None 失效
 _CAP_CACHE: Optional[Dict[str, float]] = None
+# 本地重算（2026-12-14）的版本指纹：日K库变了就重算，否则一直用进程内那份
+_CAP_LOCAL_FP: str = ''
+
+
+def local_compute_enabled() -> bool:
+    """是否用「总股本 × 本地最近收盘价」重算市值（2026-12-14 起默认开）。
+
+    为什么不再依赖外部接口：`stock/get` 是单只接口，一轮只能刷几十只就被熔断打断
+    （12-13 只入库 79 只、12-09 只 46 只），而超龄的有 5000+ 只且「最旧优先」，
+    于是 11-07 那批 3461 只饿了 37 天、后面的永远轮不到 —— 表里的市值越来越不代表现价，
+    涨回来的票被永久挡在 35 亿门槛外（西安饮食 32.5 亿 vs 实际 57.7 亿）。
+    总股本几乎不变（只有增发/回购才变），日常市值 = 总股本 × 收盘价，本地零请求就能算准。
+    """
+    try:
+        from app.cfg_universe import MARKET_CAP_LOCAL_COMPUTE
+        return bool(MARKET_CAP_LOCAL_COMPUTE)
+    except Exception:
+        return False
 
 
 def enabled_flag() -> bool:
@@ -201,6 +227,19 @@ def sina_fallback_enabled() -> bool:
         return False
 
 
+def tencent_batch_enabled() -> bool:
+    """是否优先走腾讯批量源（2026-12-14 起默认开）。
+
+    为什么放在东财闸门之前：闸门问的是"东财能不能用"，而腾讯是**另一家**的数据，
+    东财被限流不代表腾讯也拿不到 —— 老逻辑在东财冷却时整批跳过（或退到新浪 31 页），
+    等于让一家接口的可用性替另一家做决定。
+    """
+    try:
+        return bool(MARKET_CAP_TENCENT_BATCH)
+    except Exception:
+        return False
+
+
 def _wan(v) -> Optional[float]:
     """新浪的万元 → 元；非数值/空回 None（'-' 与 false 都算拿不到）。"""
     if v is None or v is False or v == '-' or v == '':
@@ -245,13 +284,17 @@ def _sina_total_pages() -> int:
 
 
 def _load_shares_map() -> Dict[str, float]:
-    """表里已有的总股本（东财 f84 刷进来的）。新浪没有这列，回填时要带着走，
-    否则 INSERT OR REPLACE 会把 total_shares 抹成 NULL（pool_backtest 靠它算市值）。"""
+    """表里已有的总股本（东财 f84 / 腾讯「总市值÷现价」刷进来的）。
+
+    新浪源没有这一列，回填时要带着走，否则 INSERT OR REPLACE 会把 total_shares
+    抹成 NULL（`pool_backtest` 靠它算市值）。2026-12-14 合并：文件里原来有两份同名
+    定义（12-14 C 方案那份覆盖了 11-06 那份），改第一份的人会看不到效果，留一份。
+    """
     conn = _conn()
     try:
-        return {r[0]: r[1] for r in conn.execute(
+        return {r[0]: float(r[1]) for r in conn.execute(
             'SELECT symbol, total_shares FROM stock_market_cap '
-            'WHERE total_shares IS NOT NULL').fetchall()}
+            'WHERE total_shares IS NOT NULL AND total_shares > 0').fetchall()}
     except sqlite3.Error:
         return {}
     finally:
@@ -339,6 +382,62 @@ def refresh_via_sina() -> Dict:
     return {'ok': len(out), 'fail': bad_pages, 'skip': 0, 'total': pages, 'source': 'sina'}
 
 
+# 本进程最近一次走腾讯批量的结果（观测/自测用；不影响选票）
+LAST_TENCENT_RUN: Dict[str, object] = {}
+
+
+def refresh_via_tencent(codes: List[str]) -> Dict:
+    """腾讯批量刷市值（2026-12-14）：一次 500 只，3000 只约 6~7 次请求、1~2 秒。
+
+    与东财单只路径的三点差别，也就是"它为什么该当主路"的理由：
+      · **不按 25 只一批复查闸门**：那条规矩是为东财限流量身定的；腾讯是另一家，
+        且一次请求带 500 只，没有"逐只被限流"的形状。东财冷却时照样能刷（闸门问的是
+        东财能不能用，不是"行情还能不能拿"）。
+      · **不受 `MARKET_CAP_MAX_PER_RUN` 截断**：1600 的上限本是"1600×0.5s 小睡 / 4 线程
+        ≈ 3.5 分钟"算出来的预算，而这里全量只要 2 秒，再截断只会制造"队尾永远刷不到"。
+      · **total_shares 用「总市值÷现价」算**（东财走 f84、新浪没这个字段只能沿用旧值）。
+        无报价（停牌）时沿用库里旧值，绝不写 NULL —— `pool_backtest` 靠它算市值。
+    """
+    global LAST_TENCENT_RUN
+    from services.data import market_cap_tencent as TC
+
+    t0 = time.time()
+    st = TC.fetch(codes)
+    got = st.get('rows') or {}
+    if not got:
+        LAST_TENCENT_RUN = {'ok': 0, 'chunks': st.get('chunks', 0),
+                            'failedChunks': st.get('failed_chunks', 0)}
+        print(f'[市值-腾讯] 一块都没解析出来（请求 {st.get("chunks", 0)} 次、'
+              f'整块失败 {st.get("failed_chunks", 0)} 次），回落新浪/东财')
+        return {'ok': 0, 'fail': len(codes), 'skip': len(codes), 'total': len(codes),
+                'source': 'tencent'}
+
+    old_shares = _load_shares_map()
+    today = datetime.now().strftime('%Y-%m-%d')
+    out = []
+    for code, (name, cap, fcap, shares) in got.items():
+        out.append((code, name, cap, fcap,
+                    shares if shares and shares > 0 else old_shares.get(code), today))
+    conn = _conn()
+    try:
+        conn.executemany(
+            'INSERT OR REPLACE INTO stock_market_cap '
+            '(symbol,name,total_cap,float_cap,total_shares,updated_date) VALUES (?,?,?,?,?,?)',
+            out)
+        conn.commit()
+    finally:
+        conn.close()
+    _CAP_CACHE = None
+    miss = st.get('missing') or []
+    LAST_TENCENT_RUN = {'ok': len(out), 'chunks': st.get('chunks', 0),
+                        'failedChunks': st.get('failed_chunks', 0), 'at': today}
+    print(f'[市值-腾讯] 入库 {len(out)}/{len(codes)} 只｜请求 {st.get("chunks", 0)} 次、'
+          f'{time.time() - t0:.1f}s（整块失败 {st.get("failed_chunks", 0)}）；'
+          f'股本按「总市值÷现价」算，无报价的沿用旧值')
+    return {'ok': len(out), 'fail': len(miss), 'skip': 0, 'total': len(codes),
+            'source': 'tencent', 'chunks': st.get('chunks', 0), 'missing': len(miss)}
+
+
 def refresh(symbols: Optional[Iterable[str]] = None,
             workers: int = MARKET_CAP_WORKERS, only_missing: Optional[bool] = None,
             max_age_days: Optional[int] = None,
@@ -379,6 +478,7 @@ def refresh(symbols: Optional[Iterable[str]] = None,
     if not codes:
         return {'ok': 0, 'fail': 0, 'skip': 0, 'total': 0}
     todo = codes
+    full_todo: Optional[List[str]] = None      # 未被 MARKET_CAP_MAX_PER_RUN 截断的那份（腾讯批量用）
     if only_missing:
         have = set(_load_cap_map().keys())
         todo = [c for c in codes if c not in have]
@@ -390,15 +490,32 @@ def refresh(symbols: Optional[Iterable[str]] = None,
               f'{len(overdue)}/{len(codes)} 只（库里最新一批 updated_date={max(upd.values()) if upd else "无"}）')
         if max_per_run and len(overdue) > max_per_run:
             overdue.sort(key=lambda c: upd.get(c) or '0000-00-00')   # 最旧优先；新股无日期排最前
-            print(f'[市值刷新] 单轮上限 {max_per_run} 只，本轮拉最旧的这些，'
-                  f'其余 {len(overdue) - max_per_run} 只下一轮继续')
+            # 这句只在**真的会截断**时打：腾讯批量一次 6~7 个请求就能全刷完，此时说
+            # "其余 N 只下一轮继续"是假的（2026-12-14 实拍：2928 只全入库了，日志却这么说）。
+            if not tencent_batch_enabled():
+                print(f'[市值刷新] 单轮上限 {max_per_run} 只，本轮拉最旧的这些，'
+                      f'其余 {len(overdue) - max_per_run} 只下一轮继续')
+            else:
+                print(f'[市值刷新] 超龄 {len(overdue)} 只；腾讯批量不截断，本轮全刷'
+                      f'（单轮上限 {max_per_run} 只只约束东财单只那条路）')
+            full_todo = overdue
             todo = overdue[:max_per_run]
         else:
             todo = overdue
+            full_todo = overdue
     if not todo:
         print('[市值刷新] 目标清单已全部在表且不超龄，无需刷新')
         _CAP_CACHE = None
         return {'ok': 0, 'fail': 0, 'skip': 0, 'total': len(codes)}
+    # 2026-12-14：腾讯批量优先，且**放在东财闸门之前**——闸门问的是"东财能不能用"，
+    # 而腾讯是另一家的数据；让一家的可用性替另一家做决定，正是 11-07 那批饿了 37 天的成因。
+    # 单轮上限在这里不生效：全量 3053 只 7 次请求 1.3 秒，截断只会让队尾永远轮不到。
+    if tencent_batch_enabled():
+        res = refresh_via_tencent(full_todo or todo)
+        if res.get('ok'):
+            return res
+        print('[市值刷新] 腾讯批量没拿到可用数据 → 回落原有路径（东财闸门 → 新浪备源）')
+
     # 2026-11-06：闸门在入口问一次（原来一轮 2400+ 只全部裸打，封禁日等于替 IP 续封）
     from services.data import eastmoney_guard
     if eastmoney_guard.skip('push2'):
@@ -496,14 +613,69 @@ LAST_LOAD_SEC = 0.0
 LAST_LOAD_ROWS = 0
 
 
+def _load_last_close_map(days: int = 15) -> Dict[str, float]:
+    """symbol -> 最近一个交易日的收盘价（只看最近 `days` 天，避免全表扫 5000 组子查询）。
+
+    停牌/长期断档的票在这里取不到，调用方会退回表内旧 total_cap（宁旧不空）。
+    """
+    conn = _conn()
+    try:
+        row = conn.execute('SELECT MAX(date) FROM stock_daily').fetchone()
+        latest = row[0] if row else None
+        if not latest:
+            return {}
+        cutoff = (datetime.strptime(latest, '%Y-%m-%d') - timedelta(days=days)).strftime('%Y-%m-%d')
+        out: Dict[str, float] = {}
+        for sym, _d, close in conn.execute(
+                'SELECT symbol, date, close FROM stock_daily '
+                'WHERE date >= ? ORDER BY date', (cutoff,)).fetchall():
+            if close and float(close) > 0:
+                out[sym] = float(close)          # ORDER BY date 升序，最后写入的就是最新一天
+        return out
+    except (sqlite3.Error, ValueError):
+        return {}
+    finally:
+        conn.close()
+
+
+def _compute_cap_map_local() -> Dict[str, float]:
+    """表内旧 total_cap 打底，能用「总股本 × 最近收盘价」的票覆盖掉。"""
+    base = _load_cap_map()
+    shares = _load_shares_map()
+    closes = _load_last_close_map()
+    out = dict(base)
+    hit = 0
+    for sym, sh in shares.items():
+        c = closes.get(sym)
+        if c and c > 0:
+            out[sym] = sh * c
+            hit += 1
+    print(f'[市值] 本地重算 {hit} 只（总股本×最近收盘价），'
+          f'其余 {len(out) - hit} 只用表内旧值（无总股本或无近期日K）')
+    return out
+
+
 def cap_map() -> Dict[str, float]:
-    global _CAP_CACHE, LAST_LOAD_SEC, LAST_LOAD_ROWS
-    if _CAP_CACHE is None:
-        import time as _time
-        _t = _time.time()
-        _CAP_CACHE = _load_cap_map()
-        LAST_LOAD_SEC = round(_time.time() - _t, 3)
-        LAST_LOAD_ROWS = len(_CAP_CACHE)
+    global _CAP_CACHE, LAST_LOAD_SEC, LAST_LOAD_ROWS, _CAP_LOCAL_FP
+    if not local_compute_enabled():
+        if _CAP_CACHE is None:
+            import time as _time
+            _t = _time.time()
+            _CAP_CACHE = _load_cap_map()
+            LAST_LOAD_SEC = round(_time.time() - _t, 3)
+            LAST_LOAD_ROWS = len(_CAP_CACHE)
+        return _CAP_CACHE
+    # 本地重算路径：按日K库指纹失效——每天同步完日K，收盘价变了，市值就得跟着变。
+    from services.support import data_version
+    fp = data_version.kline_fingerprint(KLINE_HISTORY_DB_PATH)
+    if _CAP_CACHE is not None and _CAP_LOCAL_FP == fp:
+        return _CAP_CACHE
+    import time as _time
+    _t = _time.time()
+    _CAP_CACHE = _compute_cap_map_local()
+    _CAP_LOCAL_FP = fp
+    LAST_LOAD_SEC = round(_time.time() - _t, 3)
+    LAST_LOAD_ROWS = len(_CAP_CACHE)
     return _CAP_CACHE
 
 
