@@ -49,6 +49,7 @@ from app.config import AUCTION_SNAPSHOT_ENABLED, AUCTION_SNAPSHOT_TIME, AUCTION_
 from app.config import (AUCTION_DIP_SHADOW_ENABLED, AUCTION_DIP_MORNING_TIME,
                         AUCTION_DIP_RETRY_TIME, AUCTION_DIP_EVENING_TIME)
 from app.config import PUSH_GATE_SHADOW_ENABLED, PUSH_GATE_SHADOW_EVENING_TIME
+from app.config import SEAL_CONFIRM_SHADOW_ENABLED, SEAL_CONFIRM_SHADOW_TIME
 # 龙头影子臂·前向成交回填（2026-12-03 接调度；此前脚本写好了却没人定期跑）
 # 2026-12-04：四项口径/开关已注册到配置页「运维 → 口径与开关」，cfg 常量只是默认值兜底
 from app.config import (DRAGON_SHADOW_BACKFILL_ENABLED, DRAGON_SHADOW_BACKFILL_TIME,
@@ -62,6 +63,7 @@ from app.config import (INTRADAY_DRAGON_ENABLED, INTRADAY_DRAGON_START,
                         INTRADAY_DRAGON_SHADOW)
 # 龙虎榜席位明细信息卡（2026-12-03，纯展示，不进评分/推荐/推送）
 from app.config import DRAGON_SEAT_ENABLED, DRAGON_SEAT_TIMES
+from services.support.quiet import swallow as _quiet_swallow
 
 
 # 盘后数据自检的告警去重：同一天+同一"库内最新日期"只轰一次，否则每轮重跑都发一条
@@ -140,6 +142,21 @@ async def update_hot_search_ranking_task():
         print(f'  堆栈: {traceback.format_exc()[:300]}')
 
 
+# 2026-12-14（稳定性 P0·循环停顿观测）：当前调度线程正在跑/派发的定时 job。
+# 供 services/ops/loop_stall_watch.py 在停顿日志里点名"当时在跑谁"——
+# 12-14 实测 /api/health 被占死 4 次（6~12s），4/4 紧跟「接口用量落库」，
+# 但没有观测就证不了因果。只写一个字典、整块 try，坏 job 的行为一字不变。
+CURRENT_JOB = {'name': '', 'since': 0.0}
+
+
+def _mark_current_job(name: str) -> None:
+    try:
+        CURRENT_JOB['name'] = name or ''
+        CURRENT_JOB['since'] = time.perf_counter() if name else 0.0
+    except Exception:
+        _quiet_swallow('core.scheduler', '_mark_current_job')
+
+
 def _run_pending_guarded() -> None:
     """跑一轮定时任务，但**绝不让一个坏 job 冻结整条调度**。
 
@@ -180,6 +197,7 @@ def _run_pending_guarded() -> None:
         name = (getattr(_jf, '__name__', None)
                 or getattr(getattr(_jf, 'func', None), '__name__', None)
                 or repr(_jf)[:60])
+        _mark_current_job(name)
         try:
             # 2026-11-15 GIL 根治：定时 job 的重计算派到**独立短命进程**。
             # 这些 job 的结果本来就落库、返回值全部被丢弃，主进程唯一要补的
@@ -216,10 +234,12 @@ def _run_pending_guarded() -> None:
                 try:
                     job.next_run = datetime.now() + timedelta(hours=24)
                 except Exception:
-                    pass
+                    _quiet_swallow('core.scheduler', '_run_pending_guarded')
             print(f'[定时任务 {datetime.now():%H:%M:%S}] 定时 job「{name}」抛异常（已隔离，'
                   f'本轮其余任务继续执行）: {type(e).__name__}: {e}；'
                   f'该任务已跳过一次，下次执行时间 {job.next_run:%m-%d %H:%M}')
+        finally:
+            _mark_current_job('')
     # 调度心跳（2026-11-07）：跑完一轮就记一次，给 `services/ops/sched_liveness.py` 的观察线程看。
     # 记在这里而不是观察者那边，是因为"循环还转着但什么都不执行"这种 11-06 形态，
     # 光有心跳抓不到——所以心跳只用来抓"循环彻底不转"，另一条判据去看产出行数。
@@ -228,7 +248,7 @@ def _run_pending_guarded() -> None:
         from services.ops.sched_liveness import mark_loop_beat
         mark_loop_beat(ran=_ran, errors=_errs)
     except Exception:
-        pass
+        _quiet_swallow('core.scheduler', '_run_pending_guarded')
 
 
 async def generate_review_task():
@@ -1237,6 +1257,21 @@ def run_scheduler(register_only: bool = False):
         except Exception as e:
             print(f'[定时任务 {datetime.now():%H:%M:%S}] 推送闸门影子回填轮失败: {e}')
 
+    def job_seal_confirm_shadow():
+        """封板确认腿影子（2026-12-14，P0-1）：收盘后把当天每条推荐按
+        「收盘封死 / 触板未封住（炸板）/ 未触板」三态拆开落库，并回补历史行的隔夜腿与缺口。
+        排 20:55：在日K五批（18:15~20:15）、出口分叉 20:35、龙头回填 20:50 之后，各写各的表。
+        **只记录，不改候选/评分/门槛/推送/出口文案**。"""
+        try:
+            from services.pick import seal_confirm_shadow as _scs
+            if not _scs.enabled():
+                return
+            r = _scs.run_daily()
+            if r.get('error'):
+                print(f"[封板确认影子] 本轮失败: {r['error']}")
+        except Exception as e:
+            print(f'[定时任务 {datetime.now():%H:%M:%S}] 封板确认影子轮失败: {e}')
+
     def job_dragon_shadow_backfill():
         """龙头影子臂·前向成交回填（2026-12-03 接调度）。
 
@@ -1675,7 +1710,7 @@ def run_scheduler(register_only: bool = False):
                 from services.data.kline_history import ban_cooldown_remaining
                 left = ban_cooldown_remaining()
             except Exception:
-                pass
+                _quiet_swallow('core.scheduler', 'job_sync_history')
             if left > 0:
                 print(f'[定时任务 {datetime.now():%H:%M:%S}] 主路覆盖 {c1}/{u1} 不足，'
                       f'但 baostock 仍在冷却（剩 {int(left)} 分钟）—— 本轮不敲门，'
@@ -1896,6 +1931,11 @@ def run_scheduler(register_only: bool = False):
     # （日K五批之后、竞价低吸臂 20:40 之后）；只写旁路表，不拦推送/不改评分/门槛/文案
     schedule.every().day.at(PUSH_GATE_SHADOW_EVENING_TIME).do(_warp_trading_only(job_push_gate_shadow_evening))
 
+    # 封板确认腿影子（2026-12-14，P0-1）：20:55 落当天推荐的三态（封死/炸板/未触板）
+    # + 回补历史行的隔夜腿与缺口；只写 seal_confirm_shadow，不改线上任何动作。
+    # 排在龙头回填 20:50 之后，各写各的表不抢锁。
+    schedule.every().day.at(SEAL_CONFIRM_SHADOW_TIME).do(_warp_trading_only(job_seal_confirm_shadow))
+
     # 龙头影子臂·前向成交回填（2026-12-03 接调度）：20:50 补"触发后下一根分钟 bar 成交
     # + T+1 开盘卖"九列。**不包 _warp_trading_only**——漏跑的日子要让它在周末自己补回来，
     # 脚本幂等、重复跑不翻倍。只写 dragon_shadow 旁路列，不改线上动作。
@@ -2073,6 +2113,9 @@ def run_scheduler(register_only: bool = False):
     print(f'[定时任务]   - {PUSH_GATE_SHADOW_EVENING_TIME}: 推送超价闸门影子回填（按推送价买→次日开盘卖'
           f'毛/净腿，历史缺行自愈；只记录不拦推送，'
           f'{"已启用" if PUSH_GATE_SHADOW_ENABLED else "默认关"}）')
+    print(f'[定时任务]   - {SEAL_CONFIRM_SHADOW_TIME}: 封板确认腿影子（当天推荐拆封死/炸板/未触板三态'
+          f'+回补隔夜腿与缺口；只记录不改动作，'
+          f'{"已启用" if SEAL_CONFIRM_SHADOW_ENABLED else "默认关"}）')
     print(f'[定时任务]   - {_backfill_time}: 龙头影子臂前向成交回填'
           f'（下一根分钟bar成交→T+1开盘卖，只补 fill_price IS NULL 的九列；'
           f'{"已启用" if _backfill_on else "默认关"}，'
@@ -2254,7 +2297,7 @@ def run_scheduler(register_only: bool = False):
                             from services.data.fundflow import soft_refresh_sector_flow
                             asyncio.run(soft_refresh_sector_flow())
                         except Exception:
-                            pass
+                            _quiet_swallow('core.scheduler', 'run_scheduler')
                         _m = asyncio.run(get_mainline())
                         _mm = _m.get('main') or []
                         print(f'[主线 {_now:%H:%M:%S}] '

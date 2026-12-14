@@ -641,6 +641,18 @@ SPEC: List[Dict[str, Any]] = [
         'impact': None,
     },
     {
+        'key': 'seal_confirm_shadow_enabled', 'cfg': 'SEAL_CONFIRM_SHADOW_ENABLED', 'kind': 'bool',
+        'label': '封板确认腿影子（收盘封死 / 炸板 / 未触板 三态）', 'group': '数据与门槛', 'live': True,
+        'note': '每天 20:55 把当天每条推荐按「收盘封死 / 触板未封住（炸板）/ 未触板」三态拆开，'
+                '落 seal_confirm_shadow，各算两条腿（推荐价→当日收盘、推荐价→次日开盘）。'
+                '量的是**入口**侧：炸板票该不该从推荐里剔掉（12-14 实测炸板 n=25 −2.015%/胜率 16.0%）。'
+                '**只记录，不改候选/评分/门槛/推送/出口文案**。判据预注册：可成交集（炸板+未触板）内比'
+                '「剔除炸板」与「现状」，≥20 个配对日且 按日配对差 ≥0.30pp 且 按日 t≥2；'
+                '封死组买不到，只描述不进判据；裁决必须传 forward_from＝改造后首个交易日。'
+                '关掉＝不建表不写行，推荐链路逐字节等于没这项',
+        'impact': None,
+    },
+    {
         'key': 'westock_crosscheck_enabled', 'cfg': 'WESTOCK_CROSSCHECK_ENABLED', 'kind': 'bool',
         'label': '每日双源数据校验（16:30，westock 权威）', 'group': '策略快照', 'live': True,
         'note': '把本地资金流/行情与 westock（腾讯自选股）比对，落 westock_snapshot 与 '
