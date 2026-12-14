@@ -30,6 +30,7 @@ from typing import Dict, List, Optional
 import requests
 
 from app.config import EASTMONEY_HEADERS, SQLITE_DB_PATH
+from services.support.quiet import swallow as _quiet_swallow
 
 _URL = 'https://ifzq.gtimg.cn/appstock/app/kline/mkline'
 _UA = {'User-Agent': EASTMONEY_HEADERS.get('User-Agent', 'Mozilla/5.0'),
@@ -126,7 +127,7 @@ def active_symbols(limit: int = _DEFAULT_LIMIT) -> List[str]:
                     'SELECT symbol FROM daily_candidate_pool WHERE pool_date=? '
                     'ORDER BY COALESCE(r20, -999) DESC LIMIT ?', (today, limit)).fetchall()])
             except sqlite3.Error:
-                pass
+                _quiet_swallow('services.data.minute_forward', '<module>')
     finally:
         conn.close()
     return [c for c in out if universe.in_universe(c)][:limit]
