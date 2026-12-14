@@ -28,6 +28,7 @@ from services.data.stock import fetch_with_retry, parse_tencent_batch_data
 from services.strategy.strategy import calc_stock_score_v2
 from services.strategy.risk_control import calc_risk_control
 from services.pick.recommend import calc_intraday_trajectory
+from services.support.quiet import swallow as _quiet_swallow
 
 # 止损幅度按当日振幅缩放（与 risk_control 同思路）：振幅越大容忍越宽
 _STOP_PCT_BY_AMPLITUDE = [(8, 0.12), (5, 0.10), (3, 0.08), (0, 0.06)]
@@ -115,7 +116,7 @@ def _in_active_pools(symbol: str) -> Dict:
                 if (s.get('symbol') or '').lower() == sym:
                     result['in_trend_pool'] = True
     except Exception:
-        pass
+        _quiet_swallow('services.portfolio.position', '<module>')
     return result
 
 
@@ -359,7 +360,7 @@ def _load_today_sentiment() -> Optional[Dict]:
             if rec.get('date') == today:
                 return rec.get('sentimentCycle') or None
     except Exception:
-        pass
+        _quiet_swallow('services.portfolio.position', '<module>')
     return None
 
 
@@ -506,10 +507,10 @@ async def get_portfolio_diagnosis(user_id: int = 1) -> Dict:
                     if open_px > 0 and prev_close > 0:
                         open_change = (open_px / prev_close - 1) * 100
                 except (TypeError, ValueError):
-                    pass
+                    _quiet_swallow('services.portfolio.position', '<module>')
                 return change, open_change
         except Exception:
-            pass
+            _quiet_swallow('services.portfolio.position', '<module>')
         return 0.0, None
 
     # 无持仓也给出交易环境提示（用户核心诉求：及时看到今天适不适合交易）
@@ -565,7 +566,7 @@ async def get_portfolio_diagnosis(user_id: int = 1) -> Dict:
                 if open_px > 0 and prev_close > 0:
                     market_open_change = (open_px / prev_close - 1) * 100
             except (TypeError, ValueError):
-                pass
+                _quiet_swallow('services.portfolio.position', '<module>')
         quote_map = {s: by_sym[s] for s in symbols if s in by_sym}
         return market_change, market_open_change, quote_map
 

@@ -21,12 +21,13 @@ from typing import Dict, List, Optional, Union
 from db.database import get_db_conn, load_daily_recommendations
 from services.data.stock import fetch_with_retry, parse_tencent_batch_data
 from services.portfolio.position import diagnose_position
+from services.support.quiet import swallow as _quiet_swallow
 
 # ========== 护栏常量（稳妥默认，可调） ==========
 SIM_START_CASH = 1_000_000.0     # 模拟账户初始资金
 MAX_POSITION_PCT = 0.20         # 单票 ≤20% 组合市值
-MAX_ORDER_PCT = 0.10            # 单笔 ≤10% 总资金
-DAILY_LOSS_CAP = 0.03           # 当日亏损 ≤3% 总资金 → 暂停新买
+MAX_ORDER_PCT = 0.10            # 单笔 ≤10% 当前总资产（不是初始本金，也不是当日开盘值）
+DAILY_LOSS_CAP = 0.03           # 当日亏损 ≤3% 当日开盘总资产 → 暂停新买
 PRICE_DEVIATION = 0.05          # 成交价相对建议价偏离 >5% → 拒单
 LOT = 100                       # A股一手=100股
 SIM_MAX_HOLD = 3                # 模拟账户最多持有股票只数（2026-10-13 用户规则：最多持有3支票）
@@ -113,7 +114,7 @@ def _flag(name: str, default: bool) -> bool:
         if v is not None:
             return bool(v)
     except Exception:
-        pass
+        _quiet_swallow('services.portfolio.trade_sim', '_flag')
     try:
         from app import config
         return bool(getattr(config, name.upper(), default))
@@ -234,20 +235,40 @@ async def _portfolio(user_id: int, positions: List[Dict]):
 
 
 # ---------- 护栏 ----------
+def _cap_qty(total: float, price: float) -> int:
+    """单笔金额上限（当前总资产 ×10%）内能买的最大股数，向下取整到整手。
+
+    生成建议与执行复核**共用这一个函数**——2026-12-14 的拒单就是两边口径不一致造成的：
+    生成按当前总资产 762,094 算得 2800 股（26.82 元），执行时价涨到 27.31 元、复核却用
+    当日开盘值 759,590 作基准，76,468 > 75,959 被整单拒。
+    """
+    if price <= 0 or total <= 0:
+        return 0
+    return int(total * MAX_ORDER_PCT / price / LOT) * LOT
+
+
 def _check_buy(user_id: int, symbol: str, price: float, qty: int,
                total_capital: float, cash: float, positions: List[Dict],
                day_start: float, day_pnl: float) -> Optional[str]:
+    """买入护栏。
+
+    total_capital = **当前总资产（现金＋持仓市值）**，必须是本批次算好的常量。
+    ⚠ 不要在撮合循环里逐笔重算：连续成交时持仓市值/现金会变，重算会让后面的单子
+    基准变小而误拒（历史踩坑，故本函数只接收调用方传进来的定值）。
+    day_start 只用于「当日亏损封顶」，那是当日基准，与单笔上限无关。
+    """
     if price <= 0 or qty <= 0:
         return '价格或数量非法'
     cost = price * qty
     if cost > cash + 1e-6:
         return f'资金不足（需{cost:.0f} > 可用{cash:.0f}）'
     if cost > total_capital * MAX_ORDER_PCT:
-        return f'单笔金额超上限（{cost:.0f} > 总资金{MAX_ORDER_PCT:.0%} = {total_capital*MAX_ORDER_PCT:.0f}）'
-    # 单票占比（含本次买入）
+        return f'单笔金额超上限（{cost:.0f} > 总资产{MAX_ORDER_PCT:.0%} = {total_capital*MAX_ORDER_PCT:.0f}）'
+    # 单票占比（含本次买入）：total_capital 已是"买入前总资产"，买入只是现金换持仓、
+    # 总额不变，所以分母就是它，不再 +cost（那会把分母放大、变相放宽）。
     existing = next((p for p in positions if p['symbol'].lower() == symbol.lower()), None)
     pos_after = (existing['shares'] * existing['cost_price'] if existing else 0) + cost
-    if total_capital > 0 and pos_after / (total_capital + cost) > MAX_POSITION_PCT:
+    if total_capital > 0 and pos_after / total_capital > MAX_POSITION_PCT:
         return f'单票占比超{MAX_POSITION_PCT:.0%}上限'
     if day_pnl < -DAILY_LOSS_CAP * day_start:
         return f'触及当日亏损封顶（{day_pnl:.0f} < -{DAILY_LOSS_CAP:.0%}×{day_start:.0f}），暂停新买'
@@ -331,7 +352,7 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
                              'reason': f'已达最大持仓上限（{SIM_MAX_HOLD}只）'})
             return False
         if side == 'buy':
-            err = _check_buy(user_id, sym, price, qty, day_start, cash_v, positions, day_start, day_pnl)
+            err = _check_buy(user_id, sym, price, qty, total, cash_v, positions, day_start, day_pnl)
         else:
             err = _check_sell(user_id, sym, qty, price, positions, _today())
         conn = get_db_conn(wait_for_lock=True)
@@ -369,7 +390,7 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
             if m:
                 market_change = float(m.get('changePercent') or 0)
         except Exception:
-            pass
+            _quiet_swallow('services.portfolio.trade_sim', 'generate_proposals')
         for p in positions:
             q = qmap.get(p['symbol'].lower())
             # 2026-11-03 修复：diagnose_position 是同步函数且冷缓存单只 ~1.8s，
@@ -435,7 +456,7 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
                 # 触发：实时价不高于买入参考价的容差范围（回踩到买点附近才买，不追高）
                 if price > item['bp'] * (1 + RECOMMEND_BUY_TOLERANCE):
                     continue
-                qty = max(LOT, int(total * MAX_ORDER_PCT / price / LOT) * LOT) if price > 0 else 0
+                qty = max(LOT, _cap_qty(total, price)) if price > 0 else 0
                 if qty > 0:
                     _add('buy', item['sym'], item['name'], round(price, 2), qty, 'recommend',
                          f"智能推荐：预期收益{item['exp']*100:.1f}%（买{item['bp']:.2f}→卖{item['sp']:.2f}）")
@@ -467,7 +488,7 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
             # 仅当实时价落入买入区间才生成（=明日开盘条件达成）
             if not (buy_low <= price <= buy_high) and buy_high > 0:
                 continue
-            qty = max(LOT, int(total * MAX_ORDER_PCT / price / LOT) * LOT) if price > 0 else 0
+            qty = max(LOT, _cap_qty(total, price)) if price > 0 else 0
             _add('buy', sym, f.get('name', ''), round(price, 2), qty, 'tomorrow_plan',
                  f"收评明日计划：{plan.get('condition','')}")
 
@@ -482,7 +503,7 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
             price = float(q.get('priceRaw') or q.get('price') or 0)
             if price <= 0:
                 continue
-            qty = max(LOT, int(total * MAX_ORDER_PCT / price / LOT) * LOT)
+            qty = max(LOT, _cap_qty(total, price))
             _add('buy', sym, q.get('name', sym), round(price, 2), qty, 'screener', '筛选/趋势选中生成')
 
     return {'success': True, 'created': created, 'rejected': rejected,
@@ -581,7 +602,22 @@ async def execute_sim(user_id: int) -> Dict:
             rejected.append({'symbol': sym, 'reason': f'偏离{dev:.1%}'})
             continue
         if o['side'] == 'buy':
-            err = _check_buy(user_id, sym, live, o['proposed_qty'], day_start, cash_v, positions, day_start, day_pnl)
+            # 单笔上限按**当前总资产**（total，本批次常量）复核，不是当日开盘值。
+            # 建议数量是生成时按当时价算到上限的，实时价一涨就会超限——实盘的做法是
+            # "能买多少买多少"，不是整单拒掉（2026-12-14 用户实拍：26.82 生成 2800 股，
+            # 执行价 27.31 → 76,468 超上限 76,209 被整单拒）。这里只缩不放。
+            qty = int(o['proposed_qty'])
+            cap_qty = _cap_qty(total, live)
+            if cap_qty < qty:
+                if cap_qty < LOT:
+                    err0 = (f'单笔上限不足 1 手（上限 {total*MAX_ORDER_PCT:.0f} < '
+                            f'{live:.2f}×{LOT}），无法成交')
+                    _reject(o['id'], user_id, err0)
+                    rejected.append({'symbol': sym, 'reason': err0}); continue
+                print(f'[模拟交易] {sym} 实时价 {live:.2f} 高于建议价 {o["proposed_price"]:.2f}，'
+                      f'单笔上限缩量 {qty}→{cap_qty} 股（总资产 {total:.0f}×{MAX_ORDER_PCT:.0%}）')
+                qty = cap_qty
+            err = _check_buy(user_id, sym, live, qty, total, cash_v, positions, day_start, day_pnl)
             # 换票护栏：卖单若被拒/ skipped，腾位没有真正发生，买单必须拦下，
             # 否则"卖 0 买 1"会让持仓超过 SIM_MAX_HOLD。只对新增票生效，加仓不算。
             if not err and flags['replace'] and not any(p['symbol'].lower() == sym for p in positions):
@@ -590,20 +626,20 @@ async def execute_sim(user_id: int) -> Dict:
             if err:
                 _reject(o['id'], user_id, err)
                 rejected.append({'symbol': sym, 'reason': err}); continue
-            _fill_buy(user_id, o, live)
-            cash_v -= live * o['proposed_qty']
+            _fill_buy(user_id, o, live, qty)
+            cash_v -= live * qty
             # 同步内存快照：同批后续买单的 _check_buy 要看到刚加的仓位与减少的现金。
             if flags['sell_first']:
                 existing = next((p for p in positions if p['symbol'].lower() == sym), None)
                 if existing:
                     old_s = existing['shares']
-                    existing['shares'] = old_s + o['proposed_qty']
-                    existing['cost_price'] = (old_s * existing['cost_price'] + o['proposed_qty'] * live) / existing['shares']
+                    existing['shares'] = old_s + qty
+                    existing['cost_price'] = (old_s * existing['cost_price'] + qty * live) / existing['shares']
                 else:
                     positions.append({'symbol': sym, 'name': o['name'],
-                                      'shares': o['proposed_qty'], 'cost_price': live, 'buy_date': _today()})
+                                      'shares': qty, 'cost_price': live, 'buy_date': _today()})
             filled.append({'symbol': sym, 'name': o['name'], 'side': 'buy',
-                           'price': live, 'qty': o['proposed_qty']})
+                           'price': live, 'qty': qty})
         else:
             err = _check_sell(user_id, sym, o['proposed_qty'], live, positions, _today())
             if err:
@@ -632,12 +668,13 @@ def _reject(order_id: int, user_id: int, reason: str):
     conn.commit(); conn.close()
 
 
-def _fill_buy(user_id: int, o: Dict, price: float):
+def _fill_buy(user_id: int, o: Dict, price: float, qty: Optional[int] = None):
     conn = get_db_conn(wait_for_lock=True)
     cur = conn.cursor()
     row = cur.execute('SELECT shares, cost_price, buy_date FROM sim_positions WHERE user_id=? AND symbol=?',
                       (user_id, o['symbol'])).fetchone()
-    qty = o['proposed_qty']
+    # qty 显式传入时按实际成交股数落库（价格漂移缩量后 proposed_qty ≠ filled_qty）
+    qty = int(qty if qty is not None else o['proposed_qty'])
     if row:
         old_s, old_c, old_date = row['shares'], row['cost_price'], row['buy_date']
         new_s = old_s + qty
@@ -715,12 +752,12 @@ async def get_sim_state(user_id: int) -> Dict:
             if m:
                 market_change = float(m.get('changePercent') or 0)
         except Exception:
-            pass
+            _quiet_swallow('services.portfolio.trade_sim', 'get_sim_state')
         try:
             from services.pick.recommend_review import get_recent_loser_symbols
             losers = get_recent_loser_symbols()
         except Exception:
-            pass
+            _quiet_swallow('services.portfolio.trade_sim', 'get_sim_state')
     # 诊断放线程：冷缓存单只 ~1.8s，不能卡住事件循环
     if positions:
         advice_list = await asyncio.to_thread(
