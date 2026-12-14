@@ -2,6 +2,9 @@
 
 from fastapi import APIRouter
 from ..routes_state import *
+# 2026-12-14：Top N 趋势分补算开关。routes_state 的 app.config 导入是显式清单，
+# 新配置不会随 `import *` 进来，这里单独取一次（单一源仍在 cfg_universe.py）。
+from app.config import SCAN_TREND_RECHECK_ENABLED, SCAN_TREND_RECHECK_TOP_N
 
 router = APIRouter()
 
@@ -318,8 +321,9 @@ async def hot_stock_buttons_scan(codes: str = '', force: bool = False, pool_only
         print(f'[批量扫描] 阶段 附加数据 {time.time() - _t_quote:.2f}s 明细 {_acc_t}')
 
         # 评分（传入 market_change + fund_flow_data + holder_data + rps + 基本面 + 聪明钱）
-        # 趋势分复用今日趋势扫描缓存（isUp 票）；全市场逐票现算 is_up_trend 成本过高，
-        # 反弹股抑制已在单票评分/持仓/推荐/趋势扫描路径覆盖，此处作为明确边界。
+        # 趋势分初评时复用今日趋势扫描缓存（isUp 票）；**初评后还会对 Top N 补算真实
+        # 趋势分并重评分**，否则下跌中继反弹股会在本页虚高登顶（12-14 福瑞达事故）。
+        # 全市场逐票现算仍不做——实测全量 ~10s 会拖垮 30s 轮询，Top 50 约 1s 是折中。
         _t_score = time.time()
         # 2026-11-04 代码层审查 P1：原来是循环内每票调 calc_stock_score_v2 且不传
         # weights → 函数内部 load_strategy_factor_weights() 每票查一次 DB（进程内实测
@@ -343,33 +347,76 @@ async def hot_stock_buttons_scan(codes: str = '', force: bool = False, pool_only
         # calc_stock_score_v2/calc_risk_control 均为纯函数无 IO），原来直接在 async
         # handler 里跑占用事件循环、拖慢同期的 30s 轮询。整体移入 to_thread。
         # 只包评分循环本身——行业中性化（要改 all_results）与其后的 await 持久化留外面。
+        def _score_one(stock):
+            """单票评分：初评与 Top N 补算后的重评分**共用同一套参数**，只有 trend_result 变。"""
+            sym = stock.get('symbol', '').lower()
+            ff = fund_flow_map.get(sym)
+            hd = holder_map.get(sym)
+            rps = rps_map.get(normalize_local_symbol(sym))
+            fd = fund_map.get(sym)
+            sm = sm_map.get(sym)
+            val = val_map.get(sym)
+            sm_data = {'on_board': True, 'net_amt': (sm or {}).get('net_amt', 0),
+                       'appearances': (sm or {}).get('appearances', 0)} if sm else None
+            stock['score'] = calc_stock_score_v2(stock, weights=scan_weights,
+                                                  market_change=market_change,
+                                                  fund_flow_data=ff, holder_data=hd,
+                                                  rps_data={'rps': rps},
+                                                  fundamental_data=fd, smart_money_data=sm_data,
+                                                  trend_result=scan_trend_map.get(sym))
+            # P2a/P2c: 风控止损 + 估值分位（纯函数，无额外 IO）
+            _holder_ratio = (hd or {}).get('total_num_ratio')
+            stock['valuation'] = val
+            stock['riskControl'] = calc_risk_control(
+                stock.get('price', 0), score_result=stock['score'],
+                stock=stock, valuation=val, smart_money=sm_data, holder_ratio=_holder_ratio)
+
         def _score_all():
             for stock in all_results:
-                sym = stock.get('symbol', '').lower()
-                ff = fund_flow_map.get(sym)
-                hd = holder_map.get(sym)
-                rps = rps_map.get(normalize_local_symbol(sym))
-                fd = fund_map.get(sym)
-                sm = sm_map.get(sym)
-                val = val_map.get(sym)
-                sm_data = {'on_board': True, 'net_amt': (sm or {}).get('net_amt', 0),
-                           'appearances': (sm or {}).get('appearances', 0)} if sm else None
-                stock['score'] = calc_stock_score_v2(stock, weights=scan_weights,
-                                                      market_change=market_change,
-                                                      fund_flow_data=ff, holder_data=hd,
-                                                      rps_data={'rps': rps},
-                                                      fundamental_data=fd, smart_money_data=sm_data,
-                                                      trend_result=scan_trend_map.get(sym))
-                # P2a/P2c: 风控止损 + 估值分位（纯函数，无额外 IO）
-                _holder_ratio = (hd or {}).get('total_num_ratio')
-                stock['valuation'] = val
-                stock['riskControl'] = calc_risk_control(
-                    stock.get('price', 0), score_result=stock['score'],
-                    stock=stock, valuation=val, smart_money=sm_data, holder_ratio=_holder_ratio)
+                _score_one(stock)
+
         await asyncio.to_thread(_score_all)
+
+        # 2026-12-14：Top N 补算真实趋势分并重评分、重排序。
+        # 为什么必须有这一步：原来的 trend_result 只来自当日趋势扫描结果（实测 4 只），
+        # 其余票全是 None ⇒ `_fuse()` 的死猫反弹门控与趋势融合**完全没生效**，
+        # 于是"中期趋势向下但今天涨停"的票反而登顶（福瑞达筛选页 73 分，
+        # 而单票页现算趋势分 20.2 后只有 36 分 / 看跌）——两个页面给相反结论。
+        # 成本实测：compute_trend_result 首只 0.43s（引擎初始化、进程内 memo），
+        # 后续每只 9~17ms，Top 50 约 1s；全量 976 只要 10s 故不取全量。
+        _trend_rechecked = 0
+        if SCAN_TREND_RECHECK_ENABLED and all_results:
+            def _recheck_top_trend():
+                from services.strategy.trend import compute_trend_result
+                top = sorted(all_results,
+                             key=lambda x: (x.get('score') or {}).get('total', 0),
+                             reverse=True)[:SCAN_TREND_RECHECK_TOP_N]
+                n = 0
+                for s in top:
+                    sym = (s.get('symbol') or '').lower()
+                    if not sym or sym in scan_trend_map:
+                        continue
+                    try:
+                        px = float(s.get('priceRaw') or s.get('price') or 0)
+                    except (TypeError, ValueError):
+                        px = 0.0
+                    tr = compute_trend_result(sym, px)
+                    if not tr:
+                        continue
+                    scan_trend_map[sym] = tr
+                    _score_one(s)          # 同一套参数重评分 → 门控生效
+                    n += 1
+                return n
+
+            _trend_rechecked = await asyncio.to_thread(_recheck_top_trend)
+            if _trend_rechecked:
+                print(f'[批量扫描] Top {SCAN_TREND_RECHECK_TOP_N} 趋势分补算 {_trend_rechecked} 只并重评分'
+                      f'（与单票页同口径，死猫反弹门控已生效）')
 
         # 行业中性化：按行业 P20/P80 分位数调整 strategy_score.total
         # industry_map 来自 fetch_batch_fund_flow 的 f100 字段；样本<5/行业跳过
+        # 2026-12-14：必须放在 Top N 重评分**之后**——重评分会整个替换 score dict，
+        # 放前面会被覆盖掉，industryAdjust 字段无声消失。
         if STRATEGY_INDUSTRY_NEUTRALIZATION_ENABLED:
             industry_map = {sym: (ff or {}).get('industry', '') for sym, ff in fund_flow_map.items()}
             apply_industry_neutralization(all_results, industry_map)
