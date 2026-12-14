@@ -35,6 +35,7 @@ from app.config import (
     KLINE_RECONNECT_EVERY,
     KLINE_SYNC_UNIVERSE_ONLY,
 )
+from services.support.quiet import swallow as _quiet_swallow
 
 
 class BaostockBlocked(RuntimeError):
@@ -125,13 +126,16 @@ normalize_local_symbol = _normalize_local_symbol
 
 
 def apply_selection_scope(symbols: List[str]) -> List[str]:
-    """把待同步清单收窄到"选股范围"（主板 + 非ST/退 + 总市值≥下限）。
+    """把待同步清单收窄到**数据范围**（主板 + 非ST/退）。
 
     2026-10-16 用户口径："所有的选股条件默认：沪深主板、非ST和*ST、市值大于35亿"。
-    数据层以前只听市值那一层（5222 → 4632），所以每晚仍要花 ~2160 次查询去同步
-    创业板/科创板/北交所/ST —— 那些票在选票环节 100% 被剔除，历史却是整库口径，
-    于是"覆盖率 755/5222"和"池子从 2462 只里选"是两套分母，看日志的人判断不出严重程度。
-    收窄后同步清单 = 覆盖率分母 = 选票范围，三处同一口径（实测 5222 → 2462）。
+    当时把市值也塞进同步清单，理由是"那些票在选票环节 100% 被剔除"。
+    **2026-12-14 把市值这一层摘掉**（用户「西安饮食这类票你发现不了吗」）：
+    市值会随涨跌来回翻，用它管同步清单就是"跌下去冻结、涨回来也没数据"——
+    西安饮食 10-16 断档、12-07 涨停时总市值已 35.8 亿仍进不来，同日实测 50 只同类。
+    现在同步清单只看主板/ST 两条稳定条件（实测 5222 → 约 3052 只，比含市值时多约 700 只），
+    市值/流动性/价位全部下沉到 `universe.selectable_symbols()` 那一层。
+    开关 `KLINE_SYNC_IGNORE_CAP` 关掉即逐字节回到含市值的行为。
 
     范围外的存量数据不删、只冻结（分析脚本 --all-market 仍能回放历史，只是往后不再更新）。
     """
@@ -139,13 +143,20 @@ def apply_selection_scope(symbols: List[str]) -> List[str]:
         return []
     try:
         from services.data import universe
-        if KLINE_SYNC_UNIVERSE_ONLY:
+        from app.cfg_market import KLINE_SYNC_UNIVERSE_ONLY
+        from app.cfg_universe import KLINE_SYNC_IGNORE_CAP
+        if KLINE_SYNC_IGNORE_CAP:
+            kept = sorted(universe.filter_symbols(symbols))
+            _label = '数据范围（主板+非ST，不含市值）'
+        elif KLINE_SYNC_UNIVERSE_ONLY:
             kept = universe.eligible_symbols(symbols)
+            _label = f'选股范围 {universe.describe_full()}'
         else:
             from services.data import market_cap
             kept = sorted(market_cap.filter_symbols(universe.filter_symbols(symbols)))
+            _label = '主板+非ST+市值'
         if len(kept) != len(symbols):
-            print(f'[历史K线] 选股范围 {universe.describe_full()}：{len(symbols)} → {len(kept)} 只'
+            print(f'[历史K线] {_label}：{len(symbols)} → {len(kept)} 只'
                   f'（范围外不再增量同步，存量冻结）')
         return kept
     except Exception as e:
@@ -220,7 +231,7 @@ class HistoryKlineEngine:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('services.data.kline_history', 'close')
             self._local.conn = None
 
     # ───────────────────────── 数据同步（baostock） ─────────────────────────
@@ -249,6 +260,26 @@ class HistoryKlineEngine:
         except Exception as e:
             print(f"[历史K线] 获取股票列表失败: {e}")
             return []
+
+    def gap_symbols(self) -> List[str]:
+        """本地库里「有历史、但最后一天落后于全库最新交易日」的票（只取数据范围内的）。
+
+        2026-12-14 数据范围去掉市值层后，实测 **728 只**被市值冻结过的票需要补断档
+        （556 只停在 10-15、92 只停在 11-06、63 只停在 11-27）。不补的话：市值本地化
+        拿不到近期收盘价、海选的 MA20/MA60 也算不出来，扩范围等于白扩。
+        """
+        from services.data import universe
+        scope = set(universe.sync_symbols())
+        conn = self._get_conn()
+        latest = conn.execute('SELECT MAX(date) FROM stock_daily').fetchone()[0]
+        if not latest:
+            return []
+        rows = conn.execute(
+            'SELECT symbol, MAX(date) FROM stock_daily GROUP BY symbol').fetchall()
+        out = sorted(s for s, d in rows if s in scope and d and d < latest)
+        print(f'[历史K线] 断档票 {len(out)} 只（数据范围 {len(scope)} 只，'
+              f'全库最新 {latest}）')
+        return out
 
     def backfill(self, symbols: Optional[List[str]] = None, start_date: Optional[str] = None) -> Dict:
         """首次/补数据：baostock 拉全市场前复权历史日K（单线程，断点续传 + 重试 + 定期重连）。
@@ -348,7 +379,7 @@ class HistoryKlineEngine:
             try:
                 bs.logout()
             except Exception:
-                pass
+                _quiet_swallow('services.data.kline_history', 'backfill')
         print(f"[历史K线] 回填{'中断' if aborted else '完成'} — 成功:{success} 跳过:{skipped} "
               f"失败:{failed} 写入:{written}条"
               + (f'｜本次范围外的 {total - i} 只未处理，稍后重跑自动续传' if aborted else ''))
@@ -497,7 +528,7 @@ class HistoryKlineEngine:
             try:
                 bs.logout()
             except Exception:
-                pass
+                _quiet_swallow('services.data.kline_history', 'sync_today_bulk')
         if aborted:
             print(f"[历史K线] 告警 增量同步中断 → {aborted}")
         print(f"[历史K线] 增量同步{ '中断' if aborted else '完成' } → 补到 {end_str}：{total} 只待补，"
@@ -613,14 +644,16 @@ class HistoryKlineEngine:
         day_covered = None
         try:
             from services.data import universe
-            scope = set(universe.eligible_symbols())
+            # 2026-12-14：覆盖率分母跟同步清单走（数据范围，不含市值），否则同步 3052 只、
+            # 分母只算 2329 只，覆盖率会算出 >100%。
+            scope = set(universe.sync_symbols())
             universe_n = len(scope)
             if latest:
                 day = {r[0] for r in self._get_conn().execute(
                     "SELECT DISTINCT symbol FROM stock_daily WHERE date=?", (latest,)).fetchall()}
                 day_covered = len(day & scope)
         except Exception:
-            pass
+            _quiet_swallow('services.data.kline_history', 'get_db_stats')
         stats.update(universeCount=universe_n, latestDayCovered=day_covered)
         return stats
 

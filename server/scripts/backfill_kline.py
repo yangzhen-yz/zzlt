@@ -54,6 +54,10 @@ def main() -> None:
     parser.add_argument("--db-path", default=KLINE_HISTORY_DB_PATH, help="历史库路径（默认 config.KLINE_HISTORY_DB_PATH）")
     parser.add_argument("--start-date", default=KLINE_HISTORY_START_DATE, help="回填起点 YYYY-MM-DD")
     parser.add_argument("--limit", type=int, default=0, help="仅回填前 N 只（调试用，0=全市场）")
+    parser.add_argument("--gaps-only", action="store_true",
+                        help="backfill 模式：只补「本地有历史但最后日期落后于全库最新交易日」的票。"
+                             "2026-12-14 数据范围去掉市值层后，实测 728 只被市值冻结过的票要补断档，"
+                             "不补则市值本地化拿不到近期收盘价、海选 MA20/MA60 也算不出来")
     parser.add_argument("--date", default=None,
                         help="sync 模式专用：只补到这一个交易日（用于补昨天漏掉的一天），默认今天")
     parser.add_argument("--fill-dates", default=None,
@@ -75,10 +79,10 @@ def main() -> None:
                      (f"（补到 {args.date}）" if args.date else "")))
             _print_stats(eng)
         elif args.mode == "backfill":
-            symbols = eng.get_all_symbols()
+            symbols = eng.gap_symbols() if args.gaps_only else eng.get_all_symbols()
             if not symbols:
-                print("[回填] 无法获取股票列表（baostock 登录失败？），退出")
-                sys.exit(1)
+                print("[回填] 无可回填的票（清单为空 / 无断档 / baostock 登录失败），退出")
+                sys.exit(0 if args.gaps_only else 1)
             if args.limit > 0:
                 symbols = symbols[: args.limit]
             print(f"[回填] 待处理 {len(symbols)} 只，起点 {args.start_date} ...")

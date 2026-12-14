@@ -148,6 +148,10 @@ def compute_summary() -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     try:
         out.update({
+            # 2026-12-14 起口径拆三层：syncScope=数据范围（同步清单，不含市值）、
+            # dataScope=含市值层、selectableScope=选票范围。dataScope 语义保持不动
+            # （前端与 parity_check 都在用），新口径单独给一个字段。
+            'syncScope': len(universe.sync_symbols()),
             'dataScope': len(universe.eligible_symbols()),
             'selectableScope': universe.selectable_count(),
             'scopeText': universe.describe_selectable(),
