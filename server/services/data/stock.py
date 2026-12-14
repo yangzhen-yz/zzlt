@@ -6,6 +6,7 @@ from app.config import (TENCENT_QUOTE_API, TENCENT_KLINE_API, SINA_QUOTE_API, EA
                        NEG_ANN_CALIBRATED, REALTIME_CACHE_RECLAIM_SEC, REALTIME_CACHE_MAX_KEYS, HOT_THS_PARALLEL_ENABLED)
 from services.data import source_health
 from db.database import load_stock_basic_info, save_stock_basic_info, load_hot_search_ranking, load_stock_concept_tags
+from services.support.quiet import swallow as _quiet_swallow
 
 _stock_basic_info_cache = None
 _hot_search_ranking_cache = None
@@ -549,7 +550,7 @@ async def fetch_eastmoney_hot_list():
                       '（人气榜/同花顺/腾讯仍可用）')
                 return []
         except Exception:
-            pass
+            _quiet_swallow('services.data.stock', '<module>')
         url = EASTMONEY_HOT_LIST_API
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -587,13 +588,13 @@ async def fetch_eastmoney_hot_list():
                 from services.data import eastmoney_guard
                 eastmoney_guard.ok('clist')
             except Exception:
-                pass
+                _quiet_swallow('services.data.stock', '<module>')
         else:
             try:
                 from services.data import eastmoney_guard
                 eastmoney_guard.fail('clist', last_err)
             except Exception:
-                pass
+                _quiet_swallow('services.data.stock', '<module>')
         return all_stocks
 
     def _fetch_popularity_rank() -> list:
@@ -613,7 +614,7 @@ async def fetch_eastmoney_hot_list():
             if eastmoney_guard.skip('appdata', ignore_domain=True):
                 return []
         except Exception:
-            pass
+            _quiet_swallow('services.data.stock', '<module>')
 
         def _mark_fail(err=None) -> None:
             try:
@@ -621,7 +622,7 @@ async def fetch_eastmoney_hot_list():
                 # 固定 flaky：只累计本 scope，不触发全域闸门（见 docstring）
                 eastmoney_guard.fail('appdata', err, kind='flaky')
             except Exception:
-                pass
+                _quiet_swallow('services.data.stock', '<module>')
 
         try:
             import httpx
@@ -661,7 +662,7 @@ async def fetch_eastmoney_hot_list():
                     from services.data import eastmoney_guard
                     eastmoney_guard.ok('appdata', clear_domain=False)
                 except Exception:
-                    pass
+                    _quiet_swallow('services.data.stock', '<module>')
                 print(f'[热搜榜] 人气榜API返回 {len(result)} 只')
                 return result
         except Exception as e:
@@ -730,7 +731,7 @@ async def fetch_eastmoney_hot_list():
             if eastmoney_guard.skip('ulist'):
                 return {}
         except Exception:
-            pass
+            _quiet_swallow('services.data.stock', '<module>')
         # push2 secids 格式: "1.600248,0.000001" (1=沪市, 0=深市)
         secid_map = {'sh': '1', 'sz': '0'}
         secids = ','.join(f"{secid_map.get(s[:2], '1')}.{s[2:]}" for s in symbols)
@@ -757,7 +758,9 @@ async def fetch_eastmoney_hot_list():
                     def _to_float(v, d=0):
                         if v is None or v == '' or v == '-': return d
                         try: return float(v)
-                        except: return d
+                        except:
+                            _quiet_swallow('services.data.stock', '_to_float')
+                            return d
                     result[sym] = {
                         'name': stock.get('f14', ''),
                         # 2026-10-23 修正：本请求用 fltt=2，f2/f3/f4 已是真实数值
@@ -774,13 +777,13 @@ async def fetch_eastmoney_hot_list():
                 from services.data import eastmoney_guard
                 eastmoney_guard.fail('ulist')
             except Exception:
-                pass
+                _quiet_swallow('services.data.stock', '<module>')
         if result:
             try:
                 from services.data import eastmoney_guard
                 eastmoney_guard.ok('ulist')
             except Exception:
-                pass
+                _quiet_swallow('services.data.stock', '<module>')
         return result
 
     def _fetch_tencent_quotes_map(symbols: list) -> dict:
@@ -1133,7 +1136,7 @@ def get_full_name_from_hot_search_ranking(symbol: str) -> Optional[str]:
                 if s['symbol'].lower() == symbol.lower():
                     return s['name']
     except:
-        pass
+        _quiet_swallow('services.data.stock', '<module>')
     return None
 
 async def get_stock_name(symbol: str) -> Optional[str]:
@@ -1165,7 +1168,7 @@ async def get_stock_name(symbol: str) -> Optional[str]:
             
             return name
     except:
-        pass
+        _quiet_swallow('services.data.stock', '<module>')
     return symbol
 
 async def get_kline_data(symbol: str, return_realtime: bool = False):
@@ -1239,7 +1242,7 @@ async def get_kline_data(symbol: str, return_realtime: bool = False):
                         latest_kline[3] = max(float(latest_kline[3]), float(high_val))
                         latest_kline[4] = min(float(latest_kline[4]), float(low_val))
         except Exception as e:
-            pass
+            _quiet_swallow('services.data.stock', '<module>')
 
         if return_realtime:
             return (kline, realtime_raw)

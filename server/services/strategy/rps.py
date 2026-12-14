@@ -20,6 +20,7 @@ from app.config import (EASTMONEY_HEADERS, RPS_ENABLED, RPS_PERIOD_DAYS, RPS_MIN
                         RPS_PULLBACK_FROM_LOCAL, RPS_NAME_LIVE_MAX, RPS_LEADERBOARD_TTL)
 from db.database import get_db_conn
 from services.data.stock import _sync_get
+from services.support.quiet import swallow as _quiet_swallow
 
 _LB_CACHE: Dict = {}    # 榜单结果内存缓存 {(period_days, top_n): (时间戳, 结果)}
 
@@ -62,7 +63,7 @@ def _clist_codes() -> List[str]:
         if eastmoney_guard.skip('clist'):
             return []
     except Exception:
-        pass
+        _quiet_swallow('services.strategy.rps', '<module>')
     codes: List[str] = []
     seen = set()
     # 熔断分级要用它：Python 3 在 except 块结束时会把 `e` 删掉，所以自己留一份。
@@ -92,7 +93,7 @@ def _clist_codes() -> List[str]:
                         if not eastmoney_guard.should_retry(e):
                             break        # 被封就别再戳，第三次只是续封
                     except Exception:
-                        pass
+                        _quiet_swallow('services.strategy.rps', '<module>')
                     if attempt < 2:
                         time.sleep(0.5 * (attempt + 1))
             if not batch:
@@ -114,13 +115,13 @@ def _clist_codes() -> List[str]:
             from services.data import eastmoney_guard
             eastmoney_guard.ok('clist')
         except Exception:
-            pass
+            _quiet_swallow('services.strategy.rps', '<module>')
     else:
         try:
             from services.data import eastmoney_guard
             eastmoney_guard.fail('clist', last_err)
         except Exception:
-            pass
+            _quiet_swallow('services.strategy.rps', '<module>')
     return codes
 
 
@@ -177,7 +178,7 @@ def _compute_rps(period_days: int, limit_codes: Optional[int] = None) -> Tuple[D
             if c0 > 0:
                 gains[sym] = (c1 - c0) / c0 * 100
         except Exception:
-            pass
+            _quiet_swallow('services.strategy.rps', '<module>')
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
         list(ex.map(one, codes))
@@ -418,7 +419,7 @@ async def _build_leaderboard(period_days: int = RPS_PERIOD_DAYS, top_n: int = RP
             if isinstance(val, str) and val:
                 name_map[sym.lower()] = val
     except Exception:
-        pass
+        _quiet_swallow('services.strategy.rps', '<module>')
     for sym, nm in _names_local(syms).items():
         name_map.setdefault(f'sh{sym}' if sym.startswith('6') else f'sz{sym}', nm)
         name_map.setdefault(sym, nm)
@@ -432,7 +433,7 @@ async def _build_leaderboard(period_days: int = RPS_PERIOD_DAYS, top_n: int = RP
                 if isinstance(nm, str) and nm and nm.lower() != sym:
                     name_map[sym] = nm
         except Exception:
-            pass
+            _quiet_swallow('services.strategy.rps', '<module>')
 
     # 近1月回调：默认走本地日K（一次 SQL），RPS_PULLBACK_FROM_LOCAL=False 才退回逐只现拉
     pullback_map: Dict[str, Optional[float]] = {}
@@ -453,13 +454,13 @@ async def _build_leaderboard(period_days: int = RPS_PERIOD_DAYS, top_n: int = RP
                     if high > 0:
                         return sym, round((current / high - 1) * 100, 2)
                 except Exception:
-                    pass
+                    _quiet_swallow('services.strategy.rps', '<module>')
                 return sym, None
 
             pullbacks = await asyncio.gather(*[_calc_pullback(s) for s in syms])
             pullback_map = {sym: pb for sym, pb in pullbacks}
         except Exception:
-            pass
+            _quiet_swallow('services.strategy.rps', '<module>')
 
     stocks = [{
         'symbol': sym,

@@ -36,6 +36,7 @@ from app.config import (RECOMMEND_ZONE_GATE_ENABLED, RECOMMEND_ZONE_GATE_MODE,
                         RECOMMEND_ZONE_WEAK_MAX, RECOMMEND_ZONE_WEAK_PENALTY,
                         RECOMMEND_ZONE_CHASE_MIN, RECOMMEND_ZONE_CHASE_MAX,
                         RECOMMEND_ZONE_CHASE_PENALTY)
+from services.support.quiet import swallow as _quiet_swallow
 
 _ZONES: Dict[str, str] = {
     'unknown': '涨幅缺失（不闸）',
@@ -56,7 +57,7 @@ def _setting(key: str, default):
         if key in [s['key'] for s in app_settings.SPEC]:
             return app_settings.value(key)
     except Exception:
-        pass
+        _quiet_swallow('services.strategy.momentum_zone', '<module>')
     return default
 
 

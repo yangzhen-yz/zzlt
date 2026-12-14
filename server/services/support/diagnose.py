@@ -26,6 +26,7 @@ _OFFLINE = False   # 自测置 True：禁止新浪逐票请求出网
 
 # 与 buy_range.recent_volatility 同口径：近5个已收盘交易日日收益标准差（%）
 import statistics
+from services.support.quiet import swallow as _quiet_swallow
 
 
 def _recent_vol_pct(closes: List[float], bars: int = 5) -> Optional[float]:
@@ -121,7 +122,7 @@ def layer_fundflow(code: str, full_symbol: str) -> Dict:
                         'mainNetYi': round(float(x.get('mainNetInflow') or 0) / 1e8, 2),
                         'note': '东财 f62（超大单+大单）口径'}
         except (ValueError, TypeError, KeyError):
-            pass
+            _quiet_swallow('services.support.diagnose', '<module>')
     # ③ 新浪逐票（唯一可能出网的一跳）
     if not _OFFLINE:
         try:
@@ -133,7 +134,7 @@ def layer_fundflow(code: str, full_symbol: str) -> Dict:
                         'mainNetYi': round(float(v) / 1e8, 2),
                         'note': '新浪 r0+r1 口径（与东财 f62 不同）'}
         except Exception:
-            pass
+            _quiet_swallow('services.support.diagnose', '<module>')
     return {'available': False,
             'reason': '东财被封（当日快照榜内无此票/榜为空）＋不在 westock 今日宇宙＋新浪备源无返回——本层无数据'}
 

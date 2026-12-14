@@ -37,6 +37,7 @@
 import sqlite3
 from datetime import datetime
 from typing import Dict, List, Optional
+from services.support.quiet import swallow as _quiet_swallow
 
 FEE_PCT = 0.152         # 往返费用近似：佣金万五×2 + 卖出印花万五 + 双边过户万0.1
 KLINE_FROM = '2024-01-01'    # 取数下界：要完整历史才不会把窗口首根算成"无昨收"
@@ -50,7 +51,7 @@ def enabled() -> bool:
         if v is not None:
             return bool(v)
     except Exception:
-        pass
+        _quiet_swallow('services.pick.exit_seal_shadow', '<module>')
     from app.config import EXIT_SEAL_SHADOW_ENABLED
     return bool(EXIT_SEAL_SHADOW_ENABLED)
 

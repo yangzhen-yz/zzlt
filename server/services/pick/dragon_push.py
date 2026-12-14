@@ -44,6 +44,7 @@ from app.config import (INTRADAY_DRAGON_BREAKOUT_ADD_PCT,
                         INTRADAY_DRAGON_SELL_TIME, INTRADAY_DRAGON_STOP_DAY_LOW_BUF,
                         INTRADAY_DRAGON_STOP_MODE, INTRADAY_DRAGON_STOP_PCT)
 from db.database import get_db_conn
+from services.support.quiet import swallow as _quiet_swallow
 
 PUSH_VERSION = 't2.4-2026-11-01'
 
@@ -224,7 +225,7 @@ def build_plans(row: Dict, quote: Optional[Dict], now_hm: str,
         if dragon_shadow.cond_state('pullback', C) == 'off':
             arms = [a for a in arms if a != 'pullback']
     except Exception:
-        pass
+        _quiet_swallow('services.pick.dragon_push', '<module>')
     out: List[Dict] = []
     for arm in arms:
         er = entry_range(arm, vwap, trigger, C)
@@ -479,7 +480,7 @@ def quota_check(conn, trade_date: str, symbol: str, mode: str,
                         out['ok'] = False
                         out['reasons'].append('cooldown')
                 except ValueError:
-                    pass
+                    _quiet_swallow('services.pick.dragon_push', '<module>')
     except Exception as e:
         # 额度查不出来时按"不推"处理，避免重复轰炸
         print(f'[龙头推送] 额度检查失败，本轮不推: {type(e).__name__}: {e}')
@@ -561,7 +562,7 @@ def dispatch(rows: List[Dict], now: Optional[datetime] = None,
             if not dragon_shadow.enforce('pullback', C):
                 live_arm = 'breakout'
         except Exception:
-            pass
+            _quiet_swallow('services.pick.dragon_push', '<module>')
     today = now.strftime('%Y-%m-%d')
 
     conn = None
@@ -659,5 +660,5 @@ def dispatch(rows: List[Dict], now: Optional[datetime] = None,
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('services.pick.dragon_push', '<module>')
     return stats

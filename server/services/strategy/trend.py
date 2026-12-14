@@ -12,6 +12,7 @@ from services.strategy.strategy import calc_stock_score_v2, load_strategy_factor
 from services.strategy.pattern import detect_volume_price_pattern
 from services.pick.early_signals import detect_early_signals
 from services.data.kline_history import history_available, get_engine
+from services.support.quiet import swallow as _quiet_swallow
 
 
 async def _load_kline_for_scan(symbol: str, realtime_raw_prefetched: Optional[str] = None):
@@ -146,7 +147,7 @@ def _with_scan_meta(payload: Dict, ts: float) -> Dict:
         if isinstance(payload.get('data'), dict):
             payload['data'].update(_scan_meta(ts))
     except Exception:
-        pass
+        _quiet_swallow('services.strategy.trend', '<module>')
     return payload
 
 
@@ -1576,7 +1577,7 @@ async def scan_and_remove_below_ma10():
                 try:
                     today_price = float(rt.get('priceRaw') or rt.get('price') or 0)
                 except (TypeError, ValueError):
-                    pass
+                    _quiet_swallow('services.strategy.trend', '<module>')
                 result = check_below_ma10(kline_data, today_price=today_price)
                 stock_name = get_cached_stock_name(symbol) or symbol
                 in_user = symbol in user_set

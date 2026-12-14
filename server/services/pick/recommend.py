@@ -15,6 +15,7 @@ from services.strategy.momentum_zone import (  # noqa: E402  B 涨幅段闸门�
 from services.data.valuation import get_valuation_batch
 from services.strategy.risk_control import calc_risk_control
 from services.data.placement import fetch_recent_placements
+from services.support.quiet import swallow as _quiet_swallow
 
 
 # 2026-08-31 性能优化：资金流批量拉取结果 20s 内存缓存。
@@ -47,7 +48,7 @@ async def fetch_batch_fund_flow(codes: List[str]) -> Dict[str, Dict]:
         if eastmoney_guard.skip('ulist'):
             return {}
     except Exception:
-        pass
+        _quiet_swallow('services.pick.recommend', '<module>')
 
     # 2026-08-31 性能优化：按排序后的代码集合做 20s 内存缓存
     _ck = ','.join(sorted(set(c.lower() for c in codes)))
@@ -136,7 +137,7 @@ async def fetch_batch_fund_flow(codes: List[str]) -> Dict[str, Dict]:
                     from services.data import eastmoney_guard
                     eastmoney_guard.fail('ulist', batch_errs[0])
                 except Exception:
-                    pass
+                    _quiet_swallow('services.pick.recommend', '<module>')
         # 2026-08-31 性能优化：写入内存缓存（TTL 20s）
         _FUND_FLOW_BATCH_CACHE[_ck] = {'ts': time.time(), 'data': found}
         if found:
@@ -147,7 +148,7 @@ async def fetch_batch_fund_flow(codes: List[str]) -> Dict[str, Dict]:
                     from services.data import eastmoney_guard
                     eastmoney_guard.ok('ulist')
                 except Exception:
-                    pass
+                    _quiet_swallow('services.pick.recommend', '<module>')
         return found
     except Exception as e:
         print(f'[资金流向] 靶向获取失败: {e}')
@@ -155,7 +156,7 @@ async def fetch_batch_fund_flow(codes: List[str]) -> Dict[str, Dict]:
             from services.data import eastmoney_guard
             eastmoney_guard.fail('ulist', e)
         except Exception:
-            pass
+            _quiet_swallow('services.pick.recommend', '<module>')
         return {}
 
 
@@ -252,7 +253,7 @@ def calc_buy_timing(stock: Dict, change_pct: float, amplitude: float,
         if price > 0 and high > 0:
             drawdown = (high - price) / high * 100
     except Exception:
-        pass
+        _quiet_swallow('services.pick.recommend', '<module>')
 
     # 1. 已涨停封板 → 次日竞价
     if change_pct >= TREND_LIMIT_UP_THRESHOLD:
@@ -641,7 +642,7 @@ def gen_recommend_reason_server(stock: Dict, score_result: Dict) -> str:
             if _price > 0 and _high > 0:
                 drawdown = (_high - _price) / _high * 100
         except Exception:
-            pass
+            _quiet_swallow('services.pick.recommend', '<module>')
 
         if volume_ratio > 1.2:
             if drawdown >= RECOMMEND_BOARD_BREAK_DRAWDOWN:
@@ -675,7 +676,7 @@ def gen_recommend_reason_server(stock: Dict, score_result: Dict) -> str:
                 # 只改展示文案，不动评分、选票与推送判据。
                 reasons.append('今日封板·当日不追（明日 9:25 竞价另按缺口分档裁决）')
     except Exception:
-        pass
+        _quiet_swallow('services.pick.recommend', '<module>')
 
     # 题材链 top1 跟随（2026-12-05）：命中的票把链名写进推荐理由，
     # 智能推荐页的推荐卡片直接可见——否则打了标签用户也看不到，等于没接。
@@ -685,7 +686,7 @@ def gen_recommend_reason_server(stock: Dict, score_result: Dict) -> str:
         if _tf.get('rank') == 1 and _tf.get('chain'):
             reasons.insert(0, f'题材链第一「{_tf["chain"]}」成分（+{_tf.get("bonus", 0):g}分）')
     except Exception:
-        pass
+        _quiet_swallow('services.pick.recommend', '<module>')
 
     # 信息源（2026-12-05，借鉴股修士 logic+evidence 的写法）：
     # 只挂系统里真实存在的本地数据，每条判断后面带出处，让人能追溯。
@@ -702,7 +703,7 @@ def gen_recommend_reason_server(stock: Dict, score_result: Dict) -> str:
             if _title:
                 reasons.append(f'近期公告：{_title[:30]}（公告库）')
     except Exception:
-        pass
+        _quiet_swallow('services.pick.recommend', '<module>')
 
     if not reasons:
         reasons.append(f'综合评分{score_result.get("total", 0)}分，符合{score_result.get("label", "")}特征')
@@ -748,7 +749,7 @@ def calc_intraday_trajectory(stock: Dict) -> Dict:
                                      and result['drawdown'] >= RECOMMEND_BOARD_BREAK_DRAWDOWN)
         result['big_drawdown'] = result['drawdown'] >= RECOMMEND_MAX_DRAWDOWN_FROM_HIGH
     except Exception:
-        pass
+        _quiet_swallow('services.pick.recommend', '<module>')
     return result
 
 
@@ -1370,7 +1371,7 @@ async def auto_generate_recommendations_task(source: str = 'manual'):
                 from services.data import universe as _u
                 _u._mark_liq_degrade(e, '推荐入口兜底(原池)')
             except Exception:
-                pass
+                _quiet_swallow('services.pick.recommend', '<module>')
 
         if not codes_list:
             print('[智能推荐] 股票池为空，跳过本次推荐')
@@ -1384,7 +1385,7 @@ async def auto_generate_recommendations_task(source: str = 'manual'):
                 if idx_data:
                     return idx_data.get('parsed', {}).get('changePercent', 0)
             except Exception:
-                pass
+                _quiet_swallow('services.pick.recommend', '<module>')
             return 0.0
 
         # ===== 3. 批量扫描行情 =====

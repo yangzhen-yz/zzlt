@@ -34,6 +34,7 @@ import bisect
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Set
+from services.support.quiet import swallow as _quiet_swallow
 
 _FLAGS = ('ma', 'near', 'chg', 'vol', 'rank')
 FORWARD_START_DATE = '2026-11-06'
@@ -94,7 +95,7 @@ def enabled() -> bool:
         if v is not None:
             return bool(v)
     except Exception:
-        pass
+        _quiet_swallow('services.pick.candidate_pool_shadow', '<module>')
     from app.config import CANDIDATE_POOL_SHADOW_ENABLED
     return bool(CANDIDATE_POOL_SHADOW_ENABLED)
 
@@ -112,7 +113,7 @@ def _cfg_int(key: str, cfg_name: str, default: int) -> int:
             if v is not None:
                 return int(v)
     except Exception:
-        pass
+        _quiet_swallow('services.pick.candidate_pool_shadow', '<module>')
     import app.config as _cfg
     return int(getattr(_cfg, cfg_name, default))
 

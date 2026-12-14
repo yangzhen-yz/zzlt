@@ -53,6 +53,7 @@ from app.config import (INTRADAY_DRAGON_B_ARM,
                         INTRADAY_DRAGON_SWEEP_INTERVAL_SEC, INTRADAY_DRAGON_WARN_SCORE,
                         INTRADAY_DRAGON_WATCH_SCORE)
 from db.database import get_db_conn
+from services.support.quiet import swallow as _quiet_swallow
 
 # 形态参数（全部具名，回放与实盘共用一份；改阈值只改这里）
 DRAGON_PARAMS = {
@@ -585,7 +586,7 @@ def _candidate_pool() -> List[str]:
         from services.support.push import load_user_scan_pool
         _add(load_user_scan_pool())
     except Exception:
-        pass
+        _quiet_swallow('services.pick.intraday_dragon', '<module>')
     conn = get_db_conn()
     try:
         today = datetime.now().strftime('%Y-%m-%d')
@@ -603,7 +604,7 @@ def _candidate_pool() -> List[str]:
         from services.pick.candidate_pool import load_pool
         _add([p.get('symbol') for p in load_pool(limit=60)])
     except Exception:
-        pass
+        _quiet_swallow('services.pick.intraday_dragon', '<module>')
     # 全市场预筛扫到的急拉票（保留 30 分钟）：它们可能昨天没涨停、今天才启动
     now = time.time()
     for s, ts in list(_SURGE.items()):
@@ -885,13 +886,13 @@ def run_scan() -> List[Dict]:
             from services.pick import dragon_risk
             dragon_risk.note_scan(False)
         except Exception:
-            pass
+            _quiet_swallow('services.pick.intraday_dragon', '<module>')
         raise
     try:
         from services.pick import dragon_risk
         dragon_risk.note_scan(True)
     except Exception:
-        pass
+        _quiet_swallow('services.pick.intraday_dragon', '<module>')
     cost = round(time.time() - t0, 2)
     if hits:
         legacy_hits = [h for h in hits if h.get('trigger')]
