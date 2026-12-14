@@ -19,6 +19,7 @@ from app.config import (VALUATION_ENABLED, VALUATION_OVERVALUED_PE_PCT,
 from db.database import save_valuation_batch, load_valuation_batch
 # 复用 fundflow 的 clist 封装（已含 3 次重试 + 限流规避 + 全市场 fs 组合）
 from services.data.fundflow import _clist, _FS_ALL_A
+from services.support.quiet import swallow as _quiet_swallow
 
 _VAL_FIELDS = 'f12,f13,f9,f23'   # 代码, 市场前缀, PE(TTM), PB
 _VAL_PAGE = 100                  # clist 单页硬上限
@@ -64,7 +65,7 @@ def fetch_all_valuation() -> List[Dict]:
             print('[估值] 东财 clist 在冷却/当日停调中，本次跳过（沿用库内旧分位）')
             return []
     except Exception:
-        pass
+        _quiet_swallow('services.data.valuation', '<module>')
     rows: List[Dict] = []
     pn = 1
     while True:

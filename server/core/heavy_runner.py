@@ -46,6 +46,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
+from services.support.quiet import swallow as _quiet_swallow
 
 _SERVER_DIR = Path(__file__).resolve().parent.parent
 _DATA_DIR = _SERVER_DIR / 'data'
@@ -107,7 +108,7 @@ def _write_heartbeat() -> None:
         tmp.write_text('%s %.6f\n' % (_BOOT, time.time()), encoding='utf-8')
         os.replace(tmp, _HEARTBEAT)
     except OSError:
-        pass
+        _quiet_swallow('core.heavy_runner', '<module>')
 
 
 def _heartbeat_loop() -> None:
@@ -188,7 +189,7 @@ def _reap(token: str, task_id: str, kind: str, proc: subprocess.Popen,
             try:
                 tail = log_path.read_text(encoding='utf-8', errors='replace')[-600:]
             except OSError:
-                pass
+                _quiet_swallow('core.heavy_runner', '<module>')
             _log(f'{task_id} 子进程失败 rc={rc}（{elapsed:.1f}s）'
                  f'｜日志 {log_path.name}｜{tail.strip()[:400]}')
     finally:
@@ -198,7 +199,7 @@ def _reap(token: str, task_id: str, kind: str, proc: subprocess.Popen,
         try:
             out.unlink(missing_ok=True)
         except OSError:
-            pass
+            _quiet_swallow('core.heavy_runner', '<module>')
         _prune_logs(rc == 0, log_path)
 
 
@@ -217,9 +218,9 @@ def _prune_logs(success: bool, path: Path) -> None:
                 if p.stat().st_mtime < cutoff:
                     p.unlink(missing_ok=True)
             except OSError:
-                pass
+                _quiet_swallow('core.heavy_runner', '<module>')
     except OSError:
-        pass
+        _quiet_swallow('core.heavy_runner', '<module>')
 
 
 def submit(task_id: str, kind: str, *, timeout: int = _DEFAULT_TIMEOUT,
@@ -291,14 +292,14 @@ def submit(task_id: str, kind: str, *, timeout: int = _DEFAULT_TIMEOUT,
                 try:
                     proc.kill()
                 except OSError:
-                    pass
+                    _quiet_swallow('core.heavy_runner', '<module>')
             with _state['lock']:
                 _state['running'].pop(token, None)
             _state['sem'].release()
             try:
                 out.unlink(missing_ok=True)
             except OSError:
-                pass
+                _quiet_swallow('core.heavy_runner', '<module>')
 
     threading.Thread(target=_launch, daemon=True, name='heavy-launch-' + token).start()
     return True

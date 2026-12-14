@@ -1,6 +1,7 @@
 """DAL domain: fundamental."""
 
 from ..dal_state import *
+from services.support.quiet import swallow as _quiet_swallow
 
 def save_holder_num_batch(records: List[Dict]) -> bool:
     """批量保存股东人数数据（UPSERT 语义，2026-07-06）
@@ -98,7 +99,7 @@ def save_fundamental_batch(records: List[Dict]) -> bool:
         try:
             conn.close()
         except Exception:
-            pass
+            _quiet_swallow('db.dal.fundamental', '<module>')
 
 
 def load_fundamental_batch(symbols: List[str]) -> Dict[str, Dict]:

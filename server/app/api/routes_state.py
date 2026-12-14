@@ -403,7 +403,7 @@ async def _build_daily_recs_payload() -> Dict:
                                     change_map[full_sym] = pct
                                     change_map[raw_code] = pct
                                 except (ValueError, IndexError):
-                                    pass
+                                    _quiet_swallow('app.api.routes_state', '<module>')
         except Exception as _e:
             print(f'[历史推荐] 行情解析失败: {_e}')
 
@@ -430,12 +430,12 @@ async def _build_daily_recs_payload() -> Dict:
                 try:
                     buy_price = float(bsp['buy'])
                 except (ValueError, TypeError):
-                    pass
+                    _quiet_swallow('app.api.routes_state', '<module>')
             if buy_price <= 0:
                 try:
                     buy_price = float(s.get('price', 0))
                 except (ValueError, TypeError):
-                    pass
+                    _quiet_swallow('app.api.routes_state', '<module>')
             if buy_price > 0:
                 s['profitRatio'] = round((cur - buy_price) / buy_price * 100, 2)
 
@@ -834,7 +834,7 @@ async def _load_scan_pool_detail(uid: int):
                             if not inspect.iscoroutine(price_val):
                                 realtime = float(price_val)
                         except (TypeError, ValueError):
-                            pass
+                            _quiet_swallow('app.api.routes_state', '<module>')
                         info['realtimePrice'] = realtime
                         try:
                             kline = await get_kline_data(sym)
@@ -951,6 +951,7 @@ async def _load_scan_pool_detail(uid: int):
 # 2026-07-02 : 请求头统一使用 config.EASTMONEY_HEADERS
 # 2026-07-06 A-: 模块级 requests.Session 复用连接池，避免每次请求新建 TCP 连接
 import requests as _req
+from services.support.quiet import swallow as _quiet_swallow
 _eastmoney_session: Optional[_req.Session] = None
 
 def _get_eastmoney_session() -> _req.Session:

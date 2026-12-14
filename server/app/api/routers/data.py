@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter
 from ..routes_state import *
+from services.support.quiet import swallow as _quiet_swallow
 
 router = APIRouter()
 
@@ -161,7 +162,7 @@ async def proxy_eastmoney(request: Request, path: str):
             return Response(content=b'{"error":"eastmoney clist cooling"}',
                             status_code=503, media_type="application/json")
     except Exception:
-        pass
+        _quiet_swallow('app.api.routers.data', '<module>')
     target_url = f"https://push2delay.eastmoney.com/{path}"
     query_params = dict(request.query_params)
     session = _get_eastmoney_session()
@@ -187,7 +188,7 @@ async def proxy_eastmoney(request: Request, path: str):
             from services.data import eastmoney_guard
             eastmoney_guard.ok('clist')
         except Exception:
-            pass
+            _quiet_swallow('app.api.routers.data', '<module>')
         return Response(
             content=resp.content,
             status_code=resp.status_code,
@@ -199,6 +200,6 @@ async def proxy_eastmoney(request: Request, path: str):
             from services.data import eastmoney_guard
             eastmoney_guard.fail('clist')
         except Exception:
-            pass
+            _quiet_swallow('app.api.routers.data', '<module>')
         return Response(content=b"{}", status_code=502, media_type="application/json")
 

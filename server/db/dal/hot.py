@@ -1,6 +1,7 @@
 """DAL domain: hot."""
 
 from ..dal_state import *
+from services.support.quiet import swallow as _quiet_swallow
 
 def load_hot_stock_buttons(user_id: Optional[int] = None) -> List[Dict]:
     """快捷查询自选（前端 chips）。
@@ -58,7 +59,7 @@ def save_hot_stock_buttons(stocks: List[Dict], user_id: int = 1) -> bool:
         try:
             conn.close()
         except Exception:
-            pass
+            _quiet_swallow('db.dal.hot', '<module>')
 
 
 def load_stock_concept_tags() -> Dict[str, List[str]]:
@@ -160,7 +161,7 @@ def save_fund_flow_snapshot(snap_key: str, data) -> bool:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('db.dal.hot', '<module>')
 
 
 def load_fund_flow_snapshot(snap_key: str):
@@ -179,7 +180,7 @@ def load_fund_flow_snapshot(snap_key: str):
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('db.dal.hot', '<module>')
 
 
 def save_westock_snapshot(date_key: str, rows: List[Dict]) -> int:
@@ -231,7 +232,7 @@ def save_westock_snapshot(date_key: str, rows: List[Dict]) -> int:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('db.dal.hot', '<module>')
 
 
 def load_westock_snapshot(date_key: str) -> List[Dict]:
@@ -250,7 +251,7 @@ def load_westock_snapshot(date_key: str) -> List[Dict]:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('db.dal.hot', '<module>')
 
 
 def load_hot_search_ranking() -> Dict:
@@ -290,7 +291,7 @@ def load_hot_search_ranking() -> Dict:
                     counts['change'] = int(parsed.get('change', 0) or 0)
                     counts['turnover'] = int(parsed.get('turnover', 0) or 0)
         except Exception:
-            pass
+            _quiet_swallow('db.dal.hot', '<module>')
 
         return {
             'updateTime': meta.get('updateTime', ''),

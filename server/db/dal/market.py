@@ -1,6 +1,7 @@
 """DAL domain: market."""
 
 from ..dal_state import *
+from services.support.quiet import swallow as _quiet_swallow
 
 def load_latest_focus_plan() -> Dict:
     """最新一条收评的「明日重点关注」（行动台盘后/休市段的主数据源）。
@@ -168,7 +169,7 @@ def save_daily_market_reviews(reviews: List[Dict]) -> bool:
         try:
             conn.close()
         except Exception:
-            pass
+            _quiet_swallow('db.dal.market', '<module>')
 
 
 def load_kline_cache(symbol: str, trade_date: str) -> List:
@@ -272,7 +273,7 @@ def save_cross_check(date_key: str, rows: List[Dict]) -> int:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('db.dal.market', '<module>')
 
 
 def load_cross_check(date_key: str) -> List[Dict]:
@@ -291,7 +292,7 @@ def load_cross_check(date_key: str) -> List[Dict]:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('db.dal.market', '<module>')
 
 
 def save_optimization_history(module: str, parameter_set: str = '',
@@ -332,7 +333,7 @@ def save_optimization_history(module: str, parameter_set: str = '',
         try:
             conn.close()
         except Exception:
-            pass
+            _quiet_swallow('db.dal.market', '<module>')
 
 
 def load_optimization_history(module: str = None, limit: int = 50) -> List[Dict]:

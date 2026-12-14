@@ -1,6 +1,7 @@
 """DAL domain: trend."""
 
 from ..dal_state import *
+from services.support.quiet import swallow as _quiet_swallow
 
 def load_trend_scan_freshness() -> Dict:
     """趋势扫描的"数据到哪天了"（行动台用，不解析任何 JSON）。
@@ -127,7 +128,7 @@ def save_trend_scan_results(data: Dict) -> bool:
             try:
                 conn.close()
             except:
-                pass
+                _quiet_swallow('db.dal.trend', '<module>')
 
 
 def save_trend_backtest_records(predict_date: str, results: List[Dict]) -> bool:
@@ -176,7 +177,7 @@ def save_trend_backtest_records(predict_date: str, results: List[Dict]) -> bool:
         try:
             conn.close()
         except Exception:
-            pass
+            _quiet_swallow('db.dal.trend', '<module>')
 
 
 def load_trend_backtest_records(predict_date: str = None, symbol: str = None, limit: int = 100) -> List[Dict]:
@@ -414,5 +415,5 @@ def save_trend_dimension_weights(weights_data: Dict) -> bool:
         try:
             conn.close()
         except Exception:
-            pass
+            _quiet_swallow('db.dal.trend', '<module>')
 

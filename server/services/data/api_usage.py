@@ -25,6 +25,7 @@ import time
 import ipaddress
 from datetime import datetime
 from urllib.parse import urlparse
+from services.support.quiet import swallow as _quiet_swallow
 
 # 每日预算治理：每次出站调用后按主机累加计数（只统计 quota_guard 登记过的主机）。
 # 单独 try 导入，quota_guard 即使缺失也不影响用量统计本身。
@@ -158,7 +159,7 @@ def _quota_count(url) -> None:
     try:
         _quota_bump(host)
     except Exception:
-        pass
+        _quiet_swallow('services.data.api_usage', '<module>')
 
 
 def _quota_flush() -> None:
@@ -169,7 +170,7 @@ def _quota_flush() -> None:
         from services.data.quota_guard import flush as _q_flush
         _q_flush()
     except Exception:
-        pass
+        _quiet_swallow('services.data.api_usage', '<module>')
 
 
 def _is_internal(host: str) -> bool:
@@ -340,7 +341,7 @@ def _load_limits_into_mem() -> None:
             try:
                 _limits[key] = int(r['daily_limit'])
             except (TypeError, ValueError):
-                pass
+                _quiet_swallow('services.data.api_usage', '<module>')
     except Exception as e:
         print(f'[接口用量] 读取上限失败（用默认值）: {e}')
 
