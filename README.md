@@ -1167,3 +1167,11 @@ README 只保留对项目当前代码的整体说明，两类历史日志移至�
 
 - **线上验收（12-15 12:04 看护重启，PID 28296→27268）**：12:04:13 标志被消费并删除；启动日志出现「事件循环停顿观测已启动（… + 采样循环线程栈）」；6 段预热派发、`warm_core` 14.4s、`warm_rest` 136.7s（14 份快照回填：hot_scan 73.7s / excess 20.3s / vol 0.0s / quote_deps 0.2s / misc 9.5s / heavy 30.7s）；health 连续 **12/12 200、0.004~0.028s**。实调 `/api/hot-stocks-scan?codes=sh600223&force=1` 200（72 只，福瑞达 32/bear，`buySellPoints` 正常），重启后首次冷扫描 29.7s（日K引擎冷启动，评分+趋势 16.4s）、二次 0.4s、后续 0.4~0.5s；重启后 3 轮推送零 `duplicate column` 日志；无 >1s 停顿日志（仅 12:04:24 冷扫描期间一条栈诊断，栈在 `windows_events._poll`）。
 - **二次重启验收（12-15 15:14 看护重启，PID 27268→31504）**：15:07 写标志（处于 09:10~15:10 推迟窗口），15:14:19 看护消费并删除；预热四判据齐：`6 段一次性预热已合并派发` / `< _prewarm_universe_first 结束`（15:14:27）/ `启动预热快照回填 14 份缓存`（六段耗时齐：hot_scan 15.7s、excess 11.0s、vol 0.0s、quote_deps 0.0s、misc 1.4s、heavy 24.9s，`warm_rest` rc=0 55.1s）/ `warm_core 回填完成`（3.4s）；health 连续 **24/24 200**（0.003~0.548s，全部 <1s）；实调 `/api/hot-stocks-scan?codes=sh600223&force=1` 200（70 只，福瑞达 **31/bear**，`buySellPoints` 正常，日志 `Top 50 趋势分补算 46 只并重评分`，耗时 1.6s）；重启后无 >1s 停顿日志、无探活失败；栈采样阈值已按 `tick+threshold` 对齐（本次进程已带）。
+
+## 2026-12-15 模拟盘「生成 0 条」原因回显（A 方案，只解释不改口径）
+
+- **现象**：12-14 下午到 12-15 收盘 `sim_orders` 无新单。诊断结论不是"没有符合条件的票"：12-14/12-15 每天 3 只推荐，全是涨停票 `buy_price='竞价关注'`（`buyTiming.type='auction'`，理由写明"今日封板·当日不追"）；持仓 0 → 诊断无卖单；四源全选的只读复现 `created=0/rejected=0/skipped=0`，连拒单都没有——不是护栏拦，是压根没进下单逻辑。
+- **两条技术原因**：① `generate_proposals` 的 recommend 分支要求 `float(buy)>0`，`'竞价关注'` 转数值失败 → 不入候选，且这一步不补拉行情；② tomorrow_plan 分支只读 `qmap`，而 `qmap` 只来自持仓行情 + 用户手填的代码，持仓 0 且未填代码时 `_quotes` 被调用两次都是空列表 → 计划票即使收盘价在买入区间内也被跳过。screener 源必须手填代码。
+- **A 方案（本次）**：`generate_proposals` 返回 `skip_reasons`（竞价票当日不追 / 明日计划无行情 / 无持仓 / 筛选源未填代码 / 现价高于买点 / 行情不可用等），前端 `TabSimTrade.vue` toast 补一句摘要、操作区常驻展示「最近一次生成：未成单原因」。**只新增解释字段，不改任何下单、撮合、去重、门槛条件**；原有 `created/rejected/skipped` 三字段不变。
+- **今日可用的临时绕过**：在「筛选源代码」填入明日计划票代码，qmap 就会带上它们的行情，`tomorrow_plan` 照原口径生成 pending 单（自测已验证 created=2）。**注意**：计划文案是"明日 9:25 竞价参与，9:30 后不追"，收盘追涨停不符合策略，因此不把这个绕过写成默认行为；口径改造见 B 方案。
+- **守卫**：`scripts/sim_skip_reason_selftest.py` **16/16**（内存库副本复现 0/0/0、四条原因覆盖、有行情时照旧生成、不追高/无行情/未填代码分支、前端与路由接线）；回归 `sim_order_cap_selftest`、`no_silent_swallow_selftest` 10/10、`scan_trend_recheck_selftest` 全绿；Vite build 通过，Vue lint 0 error / 22 warning（均为存量）。
