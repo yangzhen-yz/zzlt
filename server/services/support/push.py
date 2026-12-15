@@ -647,7 +647,15 @@ def pushed_today(date_str: str) -> int:
 
 # ---------- 去重（当天每只票只推一次） ----------
 
+_ENSURE_DONE: Dict[str, bool] = {'ok': False}
+
+
 def _ensure_table():
+    # 2026-12-15：原来每轮推送（60s）都无条件执行两次 ALTER TABLE ADD COLUMN，
+    # 列已存在必抛 OperationalError，被静默日志收成每天约 2800 行噪声、还白占写连接。
+    # 现在：进程内成功一次就跳过；真需要补列时先用 PRAGMA table_info 判存在再 ALTER。
+    if _ENSURE_DONE['ok']:
+        return
     try:
         conn = get_db_conn(wait_for_lock=True)
         conn.execute('''CREATE TABLE IF NOT EXISTS push_sent_log (
@@ -658,13 +666,17 @@ def _ensure_table():
         )''')
         # 2026-11-03 补两列：score=推送时的评分，channel=哪条推送链（达标即推/龙头/主推送…）。
         # 老行为 NULL；CREATE TABLE IF NOT EXISTS 不会加列，只能逐个 ALTER 兼容已存在的库。
+        existing = {r[1] for r in conn.execute('PRAGMA table_info(push_sent_log)').fetchall()}
         for col, ddl in (('score', 'REAL'), ('channel', 'TEXT')):
+            if col in existing:
+                continue
             try:
                 conn.execute(f'ALTER TABLE push_sent_log ADD COLUMN {col} {ddl}')
             except Exception:
                 _quiet_swallow('services.support.push', '_ensure_table')
         conn.commit()
         conn.close()
+        _ENSURE_DONE['ok'] = True
     except Exception as e:
         print(f'[推送] 初始化去重表失败: {e}')
 
