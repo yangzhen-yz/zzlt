@@ -799,6 +799,31 @@ class HistoryKlineEngine:
 
 
 _VOL_MAP_CACHE: Dict[str, object] = {'ts': 0.0, 'bars': 0, 'map': {}}
+# 2026-12-15：过期刷新改 SWR（stale-while-revalidate）。原来缓存一过 600s 就在
+# 调用线程里同步 load_close_map()（全市场日K，实测冷 4.0s / 热 0.8s）；扫描响应
+# 组装阶段逐票调用它，等于每 10 分钟把事件循环堵一次。现在：有旧值就先返旧值、
+# 后台单飞刷新；只有从没加载过（或窗口变了）才同步读一次。
+_VOL_REFRESHING: Dict[str, bool] = {'on': False}
+_VOL_REFRESH_LOCK = threading.Lock()
+
+
+def _load_vol_map(n: int) -> Dict[str, List[float]]:
+    raw = get_engine().load_close_map(bars=n)
+    return {sym: [c for _, c in seq] for sym, seq in raw.items()}
+
+
+def _refresh_vol_map_bg(n: int) -> None:
+    """后台单飞刷新全市场收盘缓存；失败保留旧值，不抛。"""
+    def _run():
+        try:
+            m = _load_vol_map(n)
+            _VOL_MAP_CACHE.update({'ts': time.time(), 'bars': n, 'map': m})
+        except Exception as e:
+            print(f'[波动率] 后台刷新失败（继续用旧值，10 分钟内不再重试）: {e}')
+        finally:
+            with _VOL_REFRESH_LOCK:
+                _VOL_REFRESHING['on'] = False
+    threading.Thread(target=_run, daemon=True, name='vol-map-refresh').start()
 
 
 def get_vol_close_map(bars: Optional[int] = None) -> Dict[str, List[float]]:
@@ -811,23 +836,36 @@ def get_vol_close_map(bars: Optional[int] = None) -> Dict[str, List[float]]:
         这正是 history_available 那次踩过的坑）；
       · 波动率是日级慢变量，一天只变一次 → 缓存 BUY_RANGE_VOL_CACHE_SEC，盘中各批共用。
     库不存在/没回填时返回 {}，调用方据此退回核心带宽（不硬造波动率）。
+
+    2026-12-15：过期不再同步阻塞调用方——有旧值时先返旧值并后台单飞刷新（SWR）；
+    窗口变了或从未加载过才同步读一次（调用方在事件循环里时应经 to_thread 预热）。
     """
     from app.config import BUY_RANGE_VOL_BARS, BUY_RANGE_VOL_CACHE_SEC
     n = int(bars or BUY_RANGE_VOL_BARS) + 1          # N 个收益要 N+1 个收盘
     now = time.time()
+    same_window = _VOL_MAP_CACHE['bars'] == n
+    cached_map = _VOL_MAP_CACHE['map'] or {}
     # 命中条件只看"上次尝试过 + 窗口相同 + 未过期"，**不要求非空**：
     # 库里没回填时若按空值反复重建，批量链路逐票调用会把一次全表查询放大成几百次
     # （这正是 2026-10-17 history_available 那个坑的翻版——同步查询压在事件循环上）。
-    if (_VOL_MAP_CACHE['bars'] == n
-            and now - float(_VOL_MAP_CACHE['ts']) < BUY_RANGE_VOL_CACHE_SEC):
-        return _VOL_MAP_CACHE['map']       # type: ignore[return-value]
+    if same_window and now - float(_VOL_MAP_CACHE['ts']) < BUY_RANGE_VOL_CACHE_SEC:
+        return cached_map        # type: ignore[return-value]
+    # 过期但已有旧值：先返旧值，后台单飞刷新（ts 先记上，避免每次调用都起线程）
+    if same_window and cached_map:
+        _VOL_MAP_CACHE['ts'] = now
+        with _VOL_REFRESH_LOCK:
+            start = not _VOL_REFRESHING['on']
+            if start:
+                _VOL_REFRESHING['on'] = True
+        if start:
+            _refresh_vol_map_bg(n)
+        return cached_map        # type: ignore[return-value]
     _VOL_MAP_CACHE['ts'] = now             # 先记时刻：失败也不允许下一只票再来一次
     try:
-        raw = get_engine().load_close_map(bars=n)
+        m = _load_vol_map(n)
     except Exception as e:
         print(f'[波动率] 本地日K读取失败（带宽退回核心值，10 分钟内不再重试）: {e}')
         return _VOL_MAP_CACHE['map'] or {}       # type: ignore[return-value]
-    m = {sym: [c for _, c in seq] for sym, seq in raw.items()}
     _VOL_MAP_CACHE.update({'bars': n, 'map': m})
     return m
 

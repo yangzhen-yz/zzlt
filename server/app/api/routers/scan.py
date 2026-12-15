@@ -5,6 +5,7 @@ from ..routes_state import *
 # 2026-12-14：Top N 趋势分补算开关。routes_state 的 app.config 导入是显式清单，
 # 新配置不会随 `import *` 进来，这里单独取一次（单一源仍在 cfg_universe.py）。
 from app.config import SCAN_TREND_RECHECK_ENABLED, SCAN_TREND_RECHECK_TOP_N
+from services.support.quiet import swallow as _quiet_swallow
 
 router = APIRouter()
 
@@ -480,43 +481,61 @@ async def hot_stock_buttons_scan(codes: str = '', force: bool = False, pool_only
             print(f'[扫描] 质量门槛v2过滤 {skipped} 只看涨信号（非涨停且评分<{PREDICT_SAVE_MIN_SCORE}），保留 {len(predictions)} 条')
         print(f'[批量扫描] 阶段 落库+行业 {time.time() - _t_db:.2f}s')
         
-        response = [
-            {
-                'name': s['name'],
-                'symbol': s['symbol'],
-                'code': s['code'],
-                'price': s['price'],
-                'change': s['change'],
-                'changePercent': s['changePercent'],
-                'isUp': s['isUp'],
-                'outerPlateRaw': s['outerPlateRaw'],
-                'innerPlateRaw': s['innerPlateRaw'],
-                'volumeRaw': s['volumeRaw'],
-                'turnoverRate': s['turnoverRate'],
-                'volumeRatio': s['volumeRatio'],
-                'amplitude': s['amplitude'],
-                'pe': s['pe'],
-                'weibi': s['weibi'],
-                'outerRatio': s['outerRatio'],
-                # : 附加主力净流入占比(%)，供前端 score.js calculateScore 使用
-                'mainInflowRatio': (fund_flow_map.get(s['symbol'].lower(), {}) or {}).get('main_inflow_ratio'),
-                # : 行业中性化调整值（±2/0），供前端展示
-                'industryAdjust': s['score'].get('industryAdjust', 0),
-                'score': s['score']['total'],
-                'scoreLabel': s['score']['label'],
-                'predictDirection': s['score']['predict_direction'],
-                'rps': rps_map.get(normalize_local_symbol(s['symbol'])),
-                'fundamental': fund_map.get(s['symbol'].lower()),
-                'smartMoney': ({'on_board': True,
-                                'net_amt': (sm or {}).get('net_amt', 0),
-                                'appearances': (sm or {}).get('appearances', 0)}
-                               if (sm := sm_map.get(s['symbol'].lower())) else None),
-                'valuation': s.get('valuation'),
-                'riskControl': s.get('riskControl'),
-                'buySellPoints': _recommend_svc.calc_buy_sell_points(s, score_result=s.get('score')),
-            }
-            for s in all_results
-        ]
+        # 2026-12-15 事件循环停顿修复：逐票 calc_buy_sell_points() 会触发
+        # exec_rates()（复盘表 600s 缓存）与 _vol5_for_stock()→get_vol_close_map()
+        # （全市场日K 600s 缓存），缓存过期时实测冷取 0.64s / 4.0s、热重建 0.8s，
+        # 原来这段列表推导直接跑在 async handler 里，把主循环堵住 0.4~11s
+        # （12-15 当天 24 次停顿、2 次探活 timeout）。整段挪进 to_thread，
+        # 并在入口把两份缓存各预热一次；缓存本身同时改 SWR（过期先返旧值、后台刷新）。
+        def _build_scan_response():
+            try:
+                _recommend_svc.exec_rates()
+            except Exception:
+                _quiet_swallow('app.api.routers.scan', '_build_scan_response')
+            try:
+                from services.data.kline_history import get_vol_close_map
+                get_vol_close_map()
+            except Exception:
+                _quiet_swallow('app.api.routers.scan', '_build_scan_response')
+            return [
+                {
+                    'name': s['name'],
+                    'symbol': s['symbol'],
+                    'code': s['code'],
+                    'price': s['price'],
+                    'change': s['change'],
+                    'changePercent': s['changePercent'],
+                    'isUp': s['isUp'],
+                    'outerPlateRaw': s['outerPlateRaw'],
+                    'innerPlateRaw': s['innerPlateRaw'],
+                    'volumeRaw': s['volumeRaw'],
+                    'turnoverRate': s['turnoverRate'],
+                    'volumeRatio': s['volumeRatio'],
+                    'amplitude': s['amplitude'],
+                    'pe': s['pe'],
+                    'weibi': s['weibi'],
+                    'outerRatio': s['outerRatio'],
+                    # : 附加主力净流入占比(%)，供前端 score.js calculateScore 使用
+                    'mainInflowRatio': (fund_flow_map.get(s['symbol'].lower(), {}) or {}).get('main_inflow_ratio'),
+                    # : 行业中性化调整值（±2/0），供前端展示
+                    'industryAdjust': s['score'].get('industryAdjust', 0),
+                    'score': s['score']['total'],
+                    'scoreLabel': s['score']['label'],
+                    'predictDirection': s['score']['predict_direction'],
+                    'rps': rps_map.get(normalize_local_symbol(s['symbol'])),
+                    'fundamental': fund_map.get(s['symbol'].lower()),
+                    'smartMoney': ({'on_board': True,
+                                    'net_amt': (sm or {}).get('net_amt', 0),
+                                    'appearances': (sm or {}).get('appearances', 0)}
+                                   if (sm := sm_map.get(s['symbol'].lower())) else None),
+                    'valuation': s.get('valuation'),
+                    'riskControl': s.get('riskControl'),
+                    'buySellPoints': _recommend_svc.calc_buy_sell_points(s, score_result=s.get('score')),
+                }
+                for s in all_results
+            ]
+
+        response = await asyncio.to_thread(_build_scan_response)
 
         # 2026-12-05：买入逻辑卡（热门链 / 主线 / 四池题材归因 / 板块标签 / 风险）
         # 与行动台「明日计划」、每日收评共用 services.ops.focus_reasons 同一套聚合，

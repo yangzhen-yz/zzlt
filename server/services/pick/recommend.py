@@ -1,5 +1,5 @@
 """recommend.py - split from main.py"""
-import asyncio, json, re, requests, time
+import asyncio, json, re, requests, threading, time
 from typing import List, Dict, Optional
 from datetime import datetime
 from app.config import (QUERY_DAILY_RECOMMENDATIONS_LIMIT, STRATEGY_INDUSTRY_NEUTRALIZATION_ENABLED, EASTMONEY_HOT_LIST_API, TREND_LIMIT_UP_THRESHOLD, RECOMMEND_INTRADAY_FILTER_ENABLED, RECOMMEND_LIMIT_UP_PCT, RECOMMEND_BOARD_BREAK_DRAWDOWN, RECOMMEND_MAX_DRAWDOWN_FROM_HIGH, BUY_TIMING_TAIL_AMPLITUDE_MIN, BUY_TIMING_TAIL_DRAWDOWN_MIN, BUY_TIMING_HIGH_CHASE_CHANGE_MIN, RECOMMEND_LOSER_LOOKBACK_DAYS, RECOMMEND_LOSER_LOSS_THRESHOLD, RECOMMEND_EXEC_HINT_ENABLED, RECOMMEND_EXEC_HINT, BUY_SELL_POSITION_LOW_GATE, BUY_SELL_POSITION_MIDLOW_GATE, BUY_SELL_POSITION_HIGH_GATE, BUY_SELL_TARGET_POSITION_LOW_MULT, BUY_SELL_TARGET_POSITION_MIDLOW_MULT, BUY_SELL_TARGET_POSITION_HIGH_MULT, BUY_SELL_TARGET_SCORE_HIGH_MULT, BUY_SELL_TARGET_SCORE_LOW_MULT, BUY_SELL_MAX_TARGET_PCT, RECOMMEND_CYCLE_SCHEDULE_ENABLED, RECOMMEND_MIN_SCORE_BASE, CYCLE_MAX_RECOMMEND, CYCLE_ALLOW_EMPTY, CYCLE_EXTREME_HOT_LIMIT_UPS, CYCLE_EXTREME_HOT_MAINLINE_STALE_SEC, RECOMMEND_MARKET_VETO_ENABLED)
@@ -290,29 +290,13 @@ def calc_buy_timing(stock: Dict, change_pct: float, amplitude: float,
 
 
 _RATES_CACHE: Dict = {'ts': 0.0, 'rates': {}}
+# 2026-12-15：SWR 单飞刷新标记。exec_rates 被扫描响应组装逐票调用，
+# 过期时原来同步查复盘表（实测冷 0.64s），压在事件循环上会放大停顿。
+_RATES_REFRESHING: Dict[str, bool] = {'on': False}
+_RATES_REFRESH_LOCK = threading.Lock()
 
 
-def exec_rates(max_age: float = 600.0) -> Dict:
-    """复盘实测的胜率（低吸单真实成交口径 / 现价追入口径），带 10 分钟缓存。
-
-    为什么要现取：`RECOMMEND_EXEC_HINT` 那句常量写的是"复盘132次：45%/63%"，
-    而复盘样本每天在长（现在 218 条）、口径也在改（1094 选票范围）。
-    警告文案里挂一个会过期的数字，等于让用户信一个没人再核对的结论。
-    单股分析、行动台、命令行都不传 rates，靠这里拿到同一份数。
-
-    2026-10-18 口径纠偏（根因下钻 `server/analysis_out/docs_backup_20261102/胜率低根因复盘-2026-10-18.md`）：
-    纸面"低吸参考价 60.4%"里 44/139 条次日没跌到买入价（挂单不会成交，
-    未成交组按构造 100% 胜率）——那个数字不能往卡片上放。现在给三组：
-      filledWin/filledAvg/filledN   低吸单真正成交部分的 T+1（42.1%/-1.06%，n=95）
-      filledChaseWin                同样这些成交日如果按现价追高的 T+1（25.3%）
-                                    —— 两个数的差就是"挂低吸"躲掉的诱多；
-      fillRate/dixiEv               低吸价可成交比例与纪律期望（未成交按 0，不幻想）
-      chaseWin/chaseAvg/chaseN      现价追入口径（覆盖全部推荐，不只数值买入价那些）
-    """
-    import time as _t
-    now = _t.time()
-    if now - _RATES_CACHE['ts'] < max_age and _RATES_CACHE['rates']:
-        return _RATES_CACHE['rates']
+def _fetch_exec_rates() -> Dict:
     r = {}
     try:
         from services.pick.recommend_review import get_review_summary
@@ -331,6 +315,58 @@ def exec_rates(max_age: float = 600.0) -> Dict:
              'chaseN': ex.get('n')}
     except Exception as e:
         print(f'[执行诚实化] 复盘实测数没拿到（文案退回文档口径）: {type(e).__name__}: {e}')
+    return r
+
+
+def _refresh_rates_bg() -> None:
+    """后台单飞刷新复盘胜率缓存；失败保留旧值，不抛。"""
+    def _run():
+        try:
+            r = _fetch_exec_rates()
+            # 失败/空结果保留旧值：不能因为一次刷新失败把卡片文案里的实测数抹成定性
+            if r:
+                _RATES_CACHE.update({'ts': time.time(), 'rates': r})
+        finally:
+            with _RATES_REFRESH_LOCK:
+                _RATES_REFRESHING['on'] = False
+    threading.Thread(target=_run, daemon=True, name='exec-rates-refresh').start()
+
+
+def exec_rates(max_age: float = 600.0) -> Dict:
+    """复盘实测的胜率（低吸单真实成交口径 / 现价追入口径），带 10 分钟缓存。
+
+    为什么要现取：`RECOMMEND_EXEC_HINT` 那句常量写的是"复盘132次：45%/63%"，
+    而复盘样本每天在长（现在 218 条）、口径也在改（1094 选票范围）。
+    警告文案里挂一个会过期的数字，等于让用户信一个没人再核对的结论。
+    单股分析、行动台、命令行都不传 rates，靠这里拿到同一份数。
+
+    2026-10-18 口径纠偏（根因下钻 `server/analysis_out/docs_backup_20261102/胜率低根因复盘-2026-10-18.md`）：
+    纸面"低吸参考价 60.4%"里 44/139 条次日没跌到买入价（挂单不会成交，
+    未成交组按构造 100% 胜率）——那个数字不能往卡片上放。现在给三组：
+      filledWin/filledAvg/filledN   低吸单真正成交部分的 T+1（42.1%/-1.06%，n=95）
+      filledChaseWin                同样这些成交日如果按现价追高的 T+1（25.3%）
+                                    —— 两个数的差就是"挂低吸"躲掉的诱多；
+      fillRate/dixiEv               低吸价可成交比例与纪律期望（未成交按 0，不幻想）
+      chaseWin/chaseAvg/chaseN      现价追入口径（覆盖全部推荐，不只数值买入价那些）
+
+    2026-12-15：过期但已有旧值时先返旧值、后台单飞刷新（SWR），不再在调用线程
+    同步查复盘表；只有从未取到过才同步取一次。
+    """
+    import time as _t
+    now = _t.time()
+    cached = _RATES_CACHE['rates']
+    if cached and now - _RATES_CACHE['ts'] < max_age:
+        return cached
+    if cached:
+        _RATES_CACHE['ts'] = now          # 先记时刻，避免并发调用重复起刷新线程
+        with _RATES_REFRESH_LOCK:
+            start = not _RATES_REFRESHING['on']
+            if start:
+                _RATES_REFRESHING['on'] = True
+        if start:
+            _refresh_rates_bg()
+        return cached
+    r = _fetch_exec_rates()
     _RATES_CACHE.update({'ts': now, 'rates': r})
     return r
 

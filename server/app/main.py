@@ -442,6 +442,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, 
 # 注册路由
 from app.api.routes import router
 from services.support.quiet import swallow as _quiet_swallow
+from services.ops import loop_stall_watch as _lsw_req
 app.include_router(router)
 
 @app.get("/eastmoney/{path:path}", tags=["东方财富代理"])
@@ -514,6 +515,19 @@ async def _config_reload_middleware(request, call_next):
     # 2026-10-30：把服务端处理耗时写进响应头，前端「本次加载」条用它把
     # "接口本身慢" 与 "传输/隧道排队慢" 分开。只加头，不改任何响应体。
     _t0 = time.perf_counter()
-    response = await call_next(request)
+    # 2026-12-15：登记在途请求（/api/health 自身不登记），供循环停顿日志点名
+    # 「当时哪个接口还在跑」；纯内存 dict 操作，异常不影响请求。
+    _req_token = id(request)
+    try:
+        _lsw_req.note_request_start(_req_token, request.url.path)
+    except Exception:
+        _quiet_swallow('app.main', '_config_reload_middleware')
+    try:
+        response = await call_next(request)
+    finally:
+        try:
+            _lsw_req.note_request_end(_req_token)
+        except Exception:
+            _quiet_swallow('app.main', '_config_reload_middleware')
     response.headers['X-Process-Time'] = f'{(time.perf_counter() - _t0) * 1000:.0f}'
     return response

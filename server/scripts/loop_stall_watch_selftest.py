@@ -90,6 +90,30 @@ finally:
     cfg.LOOP_STALL_WATCH_ENABLED = _cfg
 ck(w.enabled() is True, '开关恢复')
 
+# ========== [7] 12-15 增强：在途请求 + 循环线程栈采样 ==========
+print('[7] 在途请求登记与循环线程栈采样（12-15 增强）')
+w.note_request_start(101, '/api/hot-stocks-scan')
+_snap = w.inflight_snapshot()
+ck('/api/hot-stocks-scan' in _snap and '已' in _snap, f'登记后快照带路径与耗时，实得 {_snap!r}')
+w.note_request_start(102, '/api/health')
+ck(w.inflight_snapshot() == _snap, '/api/health 自身不登记（探活不是嫌疑对象）')
+w.note_request_end(102)
+w.note_request_end(101)
+ck(w.inflight_snapshot() == '', '注销后快照为空')
+w.note_request_end(101)
+ck(True, '重复注销安全（不抛）')
+_line7 = w.stall_report(3.0, 1.0, '无', '/api/x（已 3.0s）')
+ck(_line7 is not None and '在途请求: /api/x（已 3.0s）' in _line7, '停顿日志可附在途请求')
+def _probe_stack():
+    return w.format_stack(sys._getframe(), 4)
+
+
+_st = _probe_stack()
+ck('loop_stall_watch_selftest.py' in _st and '←' in _st and '_probe_stack' in _st,
+   f'栈格式化带文件名/函数/调用链：{_st[:96]}')
+ck('sys._current_frames' in _w and '_stack_probe' in _w, '守护线程采样事件循环线程栈')
+ck('note_request_start' in _m and 'note_request_end' in _m, 'main.py 中间件登记/注销在途请求')
+
 print(f'\n结果：{len(PASS)} 通过 / {len(FAIL)} 失败')
 if FAIL:
     for m in FAIL:
