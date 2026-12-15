@@ -308,6 +308,15 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
     qmap = await _quotes([p['symbol'] for p in positions] +
                          ([s for s in (symbols or [])]))
     created, rejected, skipped = [], [], 0
+    # 2026-12-15：「生成 0 条」过去只回一个数字，用户看不出是"没信号"还是"有信号但按纪律不买"。
+    # 这里只**收集解释文案**，不参与任何 generate→execute 的动作判断：
+    # 能下单的照旧下单，不能下单的把「为什么」带给前端回显。
+    skip_reasons: List[str] = []
+
+    def _note(text: str) -> None:
+        if text and text not in skip_reasons:
+            skip_reasons.append(text)
+
     # 去重：加载已有 pending + filled 单，避免反复点「生成建议」刷出重复建议 / 重复成交。
     # 关键：自动跑逻辑是 generate→execute 一气呵成，execute 后单子变 filled，
     # 若只按 pending 去重，下一次循环 pending 已空 → 重新生成 → 再次成交（这就是之前刷重复单的根因）。
@@ -378,6 +387,8 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
     # -1) 持仓诊断动作（2026-12-11 从原来的第 2 段提前到这里）
     # 必须先于买入源执行：诊断卖单腾出的名额要在本轮买入生成时就生效，
     # 否则会出现"卖出腾位、买入仍被上限拦"的时序死锁。
+    if 'diagnosis' in sources and not positions:
+        _note('持仓诊断：当前无模拟持仓，没有可生成的卖出动作')
     if 'diagnosis' in sources and positions:
         try:
             from services.pick.recommend_review import get_recent_loser_symbols
@@ -425,12 +436,16 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
         except Exception:
             rec_groups = []
         recs = rec_groups[0].get('daily_recommendations', []) if rec_groups else []
+        if not recs:
+            _note('智能推荐：最近没有推荐记录')
         # 取最近一天推荐，计算每只预期收益并排序（预期最高优先）
         scored = []
+        auction_only = 0          # 「竞价关注」这类没有数值买价的票（今日封板，按纪律不追）
         for r in recs:
             bsp = r.get('buySellPoints') or {}
+            raw_buy = (bsp.get('buy') or '') if isinstance(bsp, dict) else ''
             try:
-                bp = float(bsp.get('buy') or 0)
+                bp = float(raw_buy or 0)
                 sp = float(bsp.get('sell') or 0)
             except (TypeError, ValueError):
                 bp = sp = 0
@@ -438,6 +453,15 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
             if bp > 0 and sp > 0 and sym:
                 scored.append({'sym': sym, 'bp': bp, 'sp': sp,
                                'exp': (sp - bp) / bp, 'name': r.get('name', '')})
+            elif sym and not bp:
+                auction_only += 1
+        if auction_only:
+            _note(f'智能推荐：{auction_only} 只涨停/竞价票的买入价是「竞价关注」（今日封板按纪律不追，'
+                  f'等次日 9:25 竞价再裁决），本源需要有数值买价才会生成建议')
+        if recs and not scored and not auction_only:
+            _note('智能推荐：推荐记录缺少可用买价/卖价，无法计算预期收益')
+        no_quote = 0
+        above_buy = 0
         if scored:
             # 补拉推荐票的实时行情（positions/symbols 之外的）
             rec_syms = [s['sym'] for s in scored if s['sym'] not in qmap]
@@ -449,17 +473,24 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
                     continue
                 q = qmap.get(item['sym'])
                 if not q:
+                    no_quote += 1
                     continue
                 price = float(q.get('priceRaw') or q.get('price') or 0)
                 if price <= 0:
+                    no_quote += 1
                     continue
                 # 触发：实时价不高于买入参考价的容差范围（回踩到买点附近才买，不追高）
                 if price > item['bp'] * (1 + RECOMMEND_BUY_TOLERANCE):
+                    above_buy += 1
                     continue
                 qty = max(LOT, _cap_qty(total, price)) if price > 0 else 0
                 if qty > 0:
                     _add('buy', item['sym'], item['name'], round(price, 2), qty, 'recommend',
                          f"智能推荐：预期收益{item['exp']*100:.1f}%（买{item['bp']:.2f}→卖{item['sp']:.2f}）")
+        if no_quote:
+            _note(f'智能推荐：{no_quote} 只未取到实时行情，无法判断是否回到买点')
+        if above_buy:
+            _note(f'智能推荐：{above_buy} 只现价高于买入参考价（不追高，等回踩到买点附近）')
 
     # 1) 收评明日买入计划
     if 'tomorrow_plan' in sources:
@@ -475,6 +506,11 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
                     focus = json.loads(fj) if isinstance(fj, str) else fj
                 except Exception:
                     focus = []
+        plan_count = sum(1 for f in focus if f.get('tomorrowPlan'))
+        if not plan_count:
+            _note('明日计划：最新收评没有可执行的明日买入计划')
+        plan_no_quote = 0
+        plan_out_of_range = 0
         for f in focus:
             plan = f.get('tomorrowPlan')
             if not plan:
@@ -482,33 +518,50 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
             sym = (f.get('code') or '').lower()
             q = qmap.get(sym)
             if not q:
+                # 2026-12-15 实测根因：持仓为 0 且未填筛选代码时 qmap 是空的，
+                # 本分支自己不拉行情 → 即使收盘价在买入区间内也全被跳过（0 created/0 rejected/0 skipped）。
+                # 这里只解释，不替它拉行情——真要拉属于交易口径改动，另立 B 方案。
+                plan_no_quote += 1
                 continue
             price = float(q.get('priceRaw') or q.get('price') or 0)
             buy_low, buy_high = float(plan.get('buyLow') or 0), float(plan.get('buyHigh') or 0)
             # 仅当实时价落入买入区间才生成（=明日开盘条件达成）
             if not (buy_low <= price <= buy_high) and buy_high > 0:
+                plan_out_of_range += 1
                 continue
             qty = max(LOT, _cap_qty(total, price)) if price > 0 else 0
             _add('buy', sym, f.get('name', ''), round(price, 2), qty, 'tomorrow_plan',
                  f"收评明日计划：{plan.get('condition','')}")
+        if plan_no_quote:
+            _note(f'明日计划：{plan_no_quote} 只未取到行情（无持仓且未填筛选代码时本源不会自行拉行情，'
+                  f'属已知边界；明日竞价口径改造见后续计划）')
+        if plan_out_of_range:
+            _note(f'明日计划：{plan_out_of_range} 只现价不在买入区间内')
 
     # 2) 持仓诊断已在买入源之前执行（见上方 -1 段），此处不再重复。
     # 3) 筛选/趋势选中
+    if 'screener' in sources and not symbols:
+        _note('筛选选中：勾选了该源但未填写股票代码（在上方输入框填代码后才会生成）')
     if 'screener' in sources and symbols:
+        screener_no_quote = 0
         for sym in symbols:
             sym = sym.lower()
             q = qmap.get(sym)
             if not q:
+                screener_no_quote += 1
                 continue
             price = float(q.get('priceRaw') or q.get('price') or 0)
             if price <= 0:
+                screener_no_quote += 1
                 continue
             qty = max(LOT, _cap_qty(total, price))
             _add('buy', sym, q.get('name', sym), round(price, 2), qty, 'screener', '筛选/趋势选中生成')
+        if screener_no_quote:
+            _note(f'筛选选中：{screener_no_quote} 只未取到实时行情')
 
     return {'success': True, 'created': created, 'rejected': rejected,
             'created_count': len(created), 'rejected_count': len(rejected),
-            'skipped_count': skipped,
+            'skipped_count': skipped, 'skip_reasons': skip_reasons,
             # 本次修复的可观测字段：前端不改也能在建议列表里看到作废原因，这里带上是为了日志/自测对账
             'expired_pending_sells': expired_sells,
             'sell_dedupe_by_day': bool(flags['by_day']),
