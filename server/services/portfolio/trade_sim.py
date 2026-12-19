@@ -107,12 +107,18 @@ SELL_EXPIRE_REASON = '建议卖单跨天未执行，自动作废（今天会按�
 
 
 def _flag(name: str, default: bool) -> bool:
-    """独立开关：先热读配置页覆盖表，读不到退回 app/config.py 默认值。"""
+    """独立开关：先热读配置页覆盖表，读不到退回 app/config.py 默认值。
+
+    2026-12-19：调用 app_settings.value 前先确认该 key 已登记进 SPEC——
+    没登记的 key 会抛 KeyError('不允许修改的配置项') 再被这里吞掉，每次生成建议
+    刷 3 条静默异常日志（sim_replace_on_diagnosis 等三项漏登记时实测 27 条）。
+    """
     try:
         from services.support import app_settings
-        v = app_settings.value(name)
-        if v is not None:
-            return bool(v)
+        if any(s.get('key') == name for s in app_settings.SPEC):
+            v = app_settings.value(name)
+            if v is not None:
+                return bool(v)
     except Exception:
         _quiet_swallow('services.portfolio.trade_sim', '_flag')
     try:
@@ -120,6 +126,28 @@ def _flag(name: str, default: bool) -> bool:
         return bool(getattr(config, name.upper(), default))
     except Exception:
         return default
+
+
+def recommend_buy_cfg() -> Dict:
+    """智能推荐买入触发口径（2026-12-17，可热改、可回退）。
+
+    live=True：触发锚＝推荐生成时的现价 r['price']，上限＝锚×(1+tol%)；
+    live=False：逐字节回到原口径——锚＝低吸买价 buy×(1+RECOMMEND_BUY_TOLERANCE)。
+    容错：现价缺失/非法时退回低吸买价口径，绝不把「竞价关注」这类文字当数值买。
+    """
+    live = _flag('sim_recommend_live_anchor', True)
+    try:
+        from services.support import app_settings
+        tol_pct = float(app_settings.value('sim_recommend_live_tol_pct'))
+    except Exception:
+        tol_pct = None
+    if tol_pct is None:
+        try:
+            from app import config as _cfg
+            tol_pct = float(getattr(_cfg, 'SIM_RECOMMEND_LIVE_TOL_PCT', 5.0))
+        except Exception:
+            tol_pct = 5.0
+    return {'live': live, 'tol': max(0.0, tol_pct) / 100.0}
 
 
 def sell_dedupe_flags() -> Dict[str, bool]:
@@ -431,6 +459,7 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
 
     # 0) 智能推荐（新增信号源，按系统预期收益由高到低优先；受最多持有 N 只约束）
     if 'recommend' in sources:
+        buy_cfg = recommend_buy_cfg()   # 2026-12-17：现价锚口径（可热改/可回退），本源只读一次
         try:
             rec_groups = load_daily_recommendations()
         except Exception:
@@ -451,7 +480,17 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
                 bp = sp = 0
             sym = (r.get('symbol') or '').lower()
             if bp > 0 and sp > 0 and sym:
-                scored.append({'sym': sym, 'bp': bp, 'sp': sp,
+                # 2026-12-17 现价锚口径：触发上限用推荐时现价×(1+容忍%)，而不是低吸买价×1.03。
+                # 现价来自推荐记录 price（_row_to_recommendation 的 price 字段），缺失/非法则退回低吸口径。
+                anchor = 0.0
+                if buy_cfg['live']:
+                    try:
+                        anchor = float(str(r.get('price') or '').replace(',', '') or 0)
+                    except (TypeError, ValueError):
+                        anchor = 0.0
+                use_live = buy_cfg['live'] and anchor > 0
+                cap = anchor * (1 + buy_cfg['tol']) if use_live else bp * (1 + RECOMMEND_BUY_TOLERANCE)
+                scored.append({'sym': sym, 'bp': bp, 'sp': sp, 'cap': cap, 'use_live': use_live,
                                'exp': (sp - bp) / bp, 'name': r.get('name', '')})
             elif sym and not bp:
                 auction_only += 1
@@ -461,7 +500,9 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
         if recs and not scored and not auction_only:
             _note('智能推荐：推荐记录缺少可用买价/卖价，无法计算预期收益')
         no_quote = 0
-        above_buy = 0
+        above_buy = 0          # 现价锚口径超价
+        above_buy_legacy = 0   # 回退的低吸口径超价（文案要分开，别把回退说成追高）
+        cap_full = 0           # 已满仓（SIM_MAX_HOLD）被挡掉的票（2026-12-19：补回显）
         if scored:
             # 补拉推荐票的实时行情（positions/symbols 之外的）
             rec_syms = [s['sym'] for s in scored if s['sym'] not in qmap]
@@ -470,6 +511,10 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
             scored.sort(key=lambda x: x['exp'], reverse=True)  # 预期最高优先
             for item in scored:
                 if _cap_reached(item['sym']):
+                    # 2026-12-19：这里原来直接 continue，满仓时点「生成建议」返回
+                    # created=0 且 skip_reasons 为空（用户看不出是没信号还是满仓）。
+                    # 只计数+解释，不改任何下单条件。
+                    cap_full += 1
                     continue
                 q = qmap.get(item['sym'])
                 if not q:
@@ -479,18 +524,31 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
                 if price <= 0:
                     no_quote += 1
                     continue
-                # 触发：实时价不高于买入参考价的容差范围（回踩到买点附近才买，不追高）
-                if price > item['bp'] * (1 + RECOMMEND_BUY_TOLERANCE):
-                    above_buy += 1
+                # 触发：实时价不高于触发上限。现价锚口径 = 推荐时现价×(1+容忍%)，有限追高；
+                # 回退口径 = 低吸买价×1.03。两种都封了上限，涨停票因无数值买价早被跳过。
+                if price > item['cap']:
+                    if item['use_live']:
+                        above_buy += 1
+                    else:
+                        above_buy_legacy += 1
                     continue
                 qty = max(LOT, _cap_qty(total, price)) if price > 0 else 0
                 if qty > 0:
+                    cap_note = (f"现价锚{item['cap']:.2f}" if item['use_live']
+                                else f"低吸买点{item['bp']:.2f}")
                     _add('buy', item['sym'], item['name'], round(price, 2), qty, 'recommend',
-                         f"智能推荐：预期收益{item['exp']*100:.1f}%（买{item['bp']:.2f}→卖{item['sp']:.2f}）")
+                         f"智能推荐：预期收益{item['exp']*100:.1f}%（买{item['bp']:.2f}→卖{item['sp']:.2f}；"
+                         f"触发上限{cap_note}）")
         if no_quote:
             _note(f'智能推荐：{no_quote} 只未取到实时行情，无法判断是否回到买点')
+        if cap_full:
+            _note(f'智能推荐：{cap_full} 只已达最大持仓上限（{SIM_MAX_HOLD}只），'
+                  f'需先卖出腾出名额才会生成买单')
         if above_buy:
-            _note(f'智能推荐：{above_buy} 只现价高于买入参考价（不追高，等回踩到买点附近）')
+            _note(f'智能推荐：{above_buy} 只现价高于「推荐时现价锚×(1+{buy_cfg["tol"]*100:g}%)」上限'
+                  f'（有限追高，超出不再追；涨停票按纪律当日不追）')
+        if above_buy_legacy:
+            _note(f'智能推荐：{above_buy_legacy} 只现价高于买入参考价（不追高，等回踩到买点附近）')
 
     # 1) 收评明日买入计划
     if 'tomorrow_plan' in sources:
