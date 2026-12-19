@@ -1176,3 +1176,22 @@ README 只保留对项目当前代码的整体说明，两类历史日志移至�
 - **今日可用的临时绕过**：在「筛选源代码」填入明日计划票代码，qmap 就会带上它们的行情，`tomorrow_plan` 照原口径生成 pending 单（自测已验证 created=2）。**注意**：计划文案是"明日 9:25 竞价参与，9:30 后不追"，收盘追涨停不符合策略，因此不把这个绕过写成默认行为；口径改造见 B 方案。
 - **守卫**：`scripts/sim_skip_reason_selftest.py` **16/16**
 - **线上验收（12-15 15:39 看护重启，PID 31504→15260）**：15:35:56 写标志、15:39:15 消费；预热四判据齐（13 份快照，hot_scan 40.1s / excess 21.7s / misc 10.1s / heavy 36.5s，`warm_rest` rc=0 111.5s，`warm_core` 14.1s）；health 24/24 200（0.004~0.014s）；`/assets/TabSimTrade-CC5mUm7h.js` 与 `.css` 均 200；重启后 0 停顿、0 探活失败。curl 直调 `/api/sim/generate` 返回 401（需登录态，属预期，未绕过鉴权）；真实账户 `sim_orders` 仍 max_id=88、pending=0，诊断检查未改动模拟账户。（内存库副本复现 0/0/0、四条原因覆盖、有行情时照旧生成、不追高/无行情/未填代码分支、前端与路由接线）；回归 `sim_order_cap_selftest`、`no_silent_swallow_selftest` 10/10、`scan_trend_recheck_selftest` 全绿；Vite build 通过，Vue lint 0 error / 22 warning（均为存量）。
+
+## 2026-12-17 模拟盘智能推荐买点改「现价锚」（有限追高，可回退）
+
+- **问题**：推送达标 ≠ 模拟盘能买。12-17 盘中推了模塑科技(09:42)、铁流股份(10:53)，但模拟盘 0 单。根因是买点口径错配：主表按「当日最高分批次」保留（12-17 五批 09:45/10:00/13:30/14:05/14:45，最高 77 分的 09:45 批留主表），其低吸买价按当时现价打折算出（模塑科技现价 18.39→低吸价 17.93，触发上限 18.47=+3.5%）；而强势票从涨停回落到 +7%(19.09) 仍高于 18.47，永远买不到。**推送链路与模拟盘本就独立**（推送只发消息、不写 `sim_orders`），"推送达标"从不是买入信号。
+- **本次口径（默认开）**：`generate_proposals` 的 recommend 分支触发锚从「低吸买价 buy×(1+3%)」换成「推荐生成时现价 price×(1+容忍%)」，`SIM_RECOMMEND_LIVE_TOL_PCT=5.0` → 模塑科技 18.39×1.05=19.31，+7% 回落(19.09)可买、封板 +10%(19.62)不买。成交价仍取执行时实时价；涨停票 `buy='竞价关注'` 无数值买价照旧跳过（当日不追）。这是**有限追高不是无脑追**：上限封在推荐现价上方 5%，超出不追。
+- **两处独立开关（配置页「模拟盘」组，热改）**：`sim_recommend_live_anchor`（默认开，关掉＝逐字节回到原低吸 buy×1.03 口径）、`sim_recommend_live_tol_pct`（默认 5%，0~10 可调；调 0＝只允许不高于推荐现价才买）。现价字段缺失/非法（如「竞价关注」）自动退回低吸口径，绝不把文字当数值。默认值在 `app/cfg_recommend.py`，已补进 `__all__`（否则 `config.py` 的 `from .cfg_recommend import *` 导不出）。
+- **与影子实验的关系**：`push_gate_shadow`（台账第 22 条）现仅 24 行、未到 ≥20 配对日判据，本改动是用户拍板的策略试错（"敢于在行情好时做多，若不行再修正"），不是影子裁决上线；追高胜率若恶化，关开关/调 tol 即回退。B 方案（涨停票竞价窗口自动买、推送→模拟盘联动）**仍未做**，见 `docs/后续计划.md`。
+- **守卫**：`scripts/sim_skip_reason_selftest.py` **25/25**（新增现价锚买/不买/回退/非法字段四组；顺带修 case[2] 明日计划票硬编码随交易日假红——改为动态从 focus 取代码与买入区间）。
+- **状态**：代码+自测+文档已改，**未提交、未重启**；重启生效后需按买点口径验收真实模拟账户。
+
+## 2026-12-19 盘后优化排查（5 项修复 + 自测夹具归一化）
+
+- **排查结论（先看这条）**：当前 `:3003` 进程是 PID 16620，**启动于 2026-12-16 11:27:20**；12-17 的「现价锚」改动（9 个文件）仍在工作区未提交，**线上没跑到**。证据：12-18 成交的 89/90/91 三张买入单理由仍是旧文案「智能推荐：预期收益8.7%（买18.39→卖19.99）」，新代码会多出「触发上限…」后缀。12-18 10:18:09 成交 3 笔（模塑科技 4000 股@18.76、秦川机床 7100 股@10.65、太极股份 5600 股@13.53），持仓 3/3 满仓。
+- **修复 1：满仓时未成单原因为空**。`trade_sim.generate_proposals` recommend 分支的 `if _cap_reached(item['sym']): continue` 原来静默跳过，持仓 3 只时点生成返回 `created=0, skip_reasons=[]`。改为计数并写 `skip_reasons`：「智能推荐：N 只已达最大持仓上限（3只），需先卖出腾出名额才会生成买单」。只解释、不改任何下单条件。
+- **修复 2：新浪备源分页截断产出假宽度**。日志「东财宽度不可用，已降级新浪备源」758 次中 **40 次出现「跌0」**（如「涨1645/跌0」「涨0/跌0」）。根因：`_sina_rank_page` 失败返回 `[]`，`_sweep` 把空页当翻到底。新增 `sentiment_alt._sweep_ex` 返回 `(rows, complete)`；`market_breadth` 截断不采用（无旧值 `riseCount=None`，有旧值退回旧值并标 `stale`）；`limit_counts`/`limit_counts_async` 返回体顶层带 `complete`（`_payload` 提升）；`sentiment._alt_collect` 与 `review._fallback_limit_lists` 遇不完整放弃、走旧快照/旧池兜底。新增 `sentiment_alt_sweep_selftest` **8/8**。
+- **修复 3：事件循环停顿卸载**。自 12-16 重启以来 6 次 >1s 停顿：`theme_index._compute` 的 `_aggregate`/`_enrich` 同步跑在事件循环 3 次（1.1~1.5s）、`sentiment._final_fallback` 读收评大 JSON 1 次（1.7s）、启动时 hot-stocks-scan 1 次（1.3s）、15:51 1.0s 未采样 1 次。两处改 `asyncio.to_thread`（与 12-15 scan 响应卸载同法）。
+- **修复 4：日志噪声**。`trade_sim._flag` 每次生成建议刷 3 条 `[静默异常] KeyError: 不允许修改的配置项`（日志 27 条），因 `sim_replace_on_diagnosis`/`sim_buy_dedupe_by_day`/`sim_sell_before_buy` 未登记进 `app_settings.SPEC`（配置页也改不了）；已补登记（SPEC 90→93 项）且 `_flag` 先判 SPEC 再读。`routes_state.py` 对历史推荐 `buy='竞价关注'` 的 `float()` 改正则判数值，不再抛异常（原日志折叠 150+ 条）。
+- **修复 5：自测夹具归一化**。`sim_skip_reason_selftest` 原随生产库持仓漂移（12-18 成交后变 21/25 假红）：内存副本清空 `sim_positions`/`sim_orders` 并重置账户，case[1] 改用固定竞价票夹具，新增满仓用例 → **27/27**。`routes_split_selftest` 期望清单补上真实路由 `GET /api/theme-logic` → 128 路由全过。`no_silent_swallow` 10/10、`config_split` 557 项、`review_limit_fallback` 17/17、`review_sina_fallback` 20/20、`theme_member_index` 8/8、`loop_stall_watch` 31/31、`sim_order_cap` 20/20、`scan_buy_points_offload` 8/8、`log_encoding_guard` 25/25 全绿；`theme_index.snapshot('auto')` 与 `get_sentiment()` 冒烟正常。
+- **状态**：12-17 现价锚 + 本次 5 项修复 + 自测/文档全部在工作区，**未提交、未重启**；线上仍是 12-16 11:27 启动的旧进程（PID 16620）。需提交推送并写重启标志验收（周六休市日重启按 3 段预热形态核对）。
