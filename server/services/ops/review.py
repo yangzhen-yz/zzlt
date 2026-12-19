@@ -844,7 +844,7 @@ def _fallback_limit_lists(day_iso: str) -> Optional[Dict]:
         if SENTIMENT_ALT_FALLBACK:
             from services.data import sentiment_alt
             r = sentiment_alt.limit_counts()
-            if r and 'ztList' in r:
+            if r and 'ztList' in r and r.get('complete', True):
                 return {'zt': r.get('ztList') or [], 'dt': r.get('dtList') or [],
                         'source': f"{r.get('source') or 'sina_rank'}_alt"}
     except Exception as e:
