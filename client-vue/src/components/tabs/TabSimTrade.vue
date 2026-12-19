@@ -68,6 +68,14 @@
         <button class="btn" @click="onExecute" :disabled="busy">执行模拟成交</button>
         <span class="busy-tip" v-if="busy">处理中…</span>
       </div>
+      <!-- 2026-12-15：过去「已生成 0 条」只有数字，看不出是没信号还是按纪律不买。
+           后端 generate 现在返回 skip_reasons，这里常驻展示最近一次的原因（toast 会消失）。 -->
+      <div class="gen-hints" v-if="genHints.length">
+        <div class="gen-hints-title">最近一次生成：未成单原因</div>
+        <ul>
+          <li v-for="(hint, i) in genHints" :key="i">{{ hint }}</li>
+        </ul>
+      </div>
     </div>
 
     <!-- 模拟持仓 -->
@@ -239,6 +247,8 @@
   const sources = ref(['recommend', 'tomorrow_plan', 'diagnosis', 'screener'])
   const symbolsText = ref('')
   const busy = ref(false)
+  // 最近一次「从信号生成建议」的未成单原因（后端 skip_reasons 原样展示，只解释不拦单）
+  const genHints = ref([])
   // 页面加载自动「生成建议 + 执行成交」开关（localStorage 记住勾选状态，仅当前页生效）
   const AUTO_RUN_KEY = 'sim_auto_run_on_load'
   const autoRunOnLoad = ref(localStorage.getItem(AUTO_RUN_KEY) === '1')
@@ -310,7 +320,9 @@
       })
       if (d.success) {
         const skip = d.skipped_count ? `，${d.skipped_count} 条已存在跳过` : ''
-        showNotification(`已生成 ${d.created_count ?? 0} 条建议，${d.rejected_count ?? 0} 条被护栏拦截${skip}`)
+        genHints.value = Array.isArray(d.skip_reasons) ? d.skip_reasons : []
+        const why = genHints.value.length ? '；未成单原因见下方提示' : ''
+        showNotification(`已生成 ${d.created_count ?? 0} 条建议，${d.rejected_count ?? 0} 条被护栏拦截${skip}${why}`)
         await load()
       }
     } catch (e) {
@@ -537,6 +549,27 @@
   .busy-tip {
     font-size: 12px;
     color: var(--text-secondary);
+  }
+  /* 未成单原因常驻区：只在最近一次生成有跳过原因时出现，文案全部来自后端 */
+  .gen-hints {
+    background: var(--bg-primary, #fff);
+    border: 1px solid var(--border-subtle, #e5e7eb);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
+    color: var(--text-secondary, #64748b);
+  }
+  .gen-hints-title {
+    font-weight: 600;
+    color: var(--text-primary, #1f2937);
+    margin-bottom: 4px;
+  }
+  .gen-hints ul {
+    margin: 0;
+    padding-left: 18px;
+  }
+  .gen-hints li {
+    line-height: 1.7;
   }
 
   .sim-section {

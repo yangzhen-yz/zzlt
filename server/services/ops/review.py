@@ -8,6 +8,7 @@ from db.database import (get_db_conn, load_daily_recommendations, load_trend_sca
 from services.data.stock import fetch_stock_data
 from services.data.fundflow import _BROAD_CONCEPT_BLOCKLIST
 from services.data.limit_pool import save_pools
+from services.support.quiet import swallow as _quiet_swallow
 
 _EASTMONEY_CLIST_BASE = 'https://push2delay.eastmoney.com/api/qt/clist/get'
 _EM_UT = 'b2884a393a59ad64002292a3e90d46a5'
@@ -415,7 +416,7 @@ def _em_zt_pool_get(date_str: str, pool_type: str = 'zt', pagesize: int = 500, r
             print(f'[收评] {pool_type}pool 跳过：东财 pools 家族在冷却/停调中')
             return []
     except Exception:
-        pass
+        _quiet_swallow('services.ops.review', '<module>')
     sort_type = 'fbt:asc' if pool_type == 'zt' else 'fund:asc'
     params = {
         'ut': _EM_POOL_UT,
@@ -438,7 +439,7 @@ def _em_zt_pool_get(date_str: str, pool_type: str = 'zt', pagesize: int = 500, r
                 # 替 clist/ulist 提前探测（那正是 10-23 给 appdata 定同样的规矩的理由）
                 eastmoney_guard.ok('pools', clear_domain=False)
             except Exception:
-                pass
+                _quiet_swallow('services.ops.review', '<module>')
             return pool
         except Exception as e:
             last_err = e
@@ -447,7 +448,7 @@ def _em_zt_pool_get(date_str: str, pool_type: str = 'zt', pagesize: int = 500, r
                 if not eastmoney_guard.should_retry(e):
                     break
             except Exception:
-                pass
+                _quiet_swallow('services.ops.review', '<module>')
             if attempt < retries - 1:
                 time.sleep(0.5 * (attempt + 1))
     print(f'[收评] {pool_type}pool 重试后仍失败（{attempt + 1}/{retries} 次）'
@@ -456,7 +457,7 @@ def _em_zt_pool_get(date_str: str, pool_type: str = 'zt', pagesize: int = 500, r
         from services.data import eastmoney_guard
         eastmoney_guard.fail('pools', last_err)
     except Exception:
-        pass
+        _quiet_swallow('services.ops.review', '<module>')
     return []
 
 
@@ -492,7 +493,7 @@ def _em_clist_get(fid: str, fs: str, fields: str, pz: int, po: int = 1, pn: int 
         if eastmoney_guard.skip('clist'):
             return []
     except Exception:
-        pass
+        _quiet_swallow('services.ops.review', '<module>')
     params = {
         'pn': pn, 'pz': pz, 'po': po, 'np': 1, 'fltt': 2, 'invt': 2,
         'fid': fid, 'fs': fs, 'fields': fields, 'ut': _EM_UT,
@@ -516,7 +517,7 @@ def _em_clist_get(fid: str, fs: str, fields: str, pz: int, po: int = 1, pn: int 
                 from services.data import eastmoney_guard
                 eastmoney_guard.ok('clist')
             except Exception:
-                pass
+                _quiet_swallow('services.ops.review', '<module>')
             return (data.get('data') or {}).get('diff') or []
         except Exception as e:
             last_err = e
@@ -526,7 +527,7 @@ def _em_clist_get(fid: str, fs: str, fields: str, pz: int, po: int = 1, pn: int 
                 if not eastmoney_guard.should_retry(e):
                     break
             except Exception:
-                pass
+                _quiet_swallow('services.ops.review', '<module>')
             if attempt < retries - 1:
                 time.sleep(0.5 * (attempt + 1))
     print(f'[收评] clist 重试后仍失败（{attempt + 1}/{retries} 次）'
@@ -535,7 +536,7 @@ def _em_clist_get(fid: str, fs: str, fields: str, pz: int, po: int = 1, pn: int 
         from services.data import eastmoney_guard
         eastmoney_guard.fail('clist', last_err)
     except Exception:
-        pass
+        _quiet_swallow('services.ops.review', '<module>')
     return []
 
 
@@ -553,7 +554,7 @@ def _em_zb_pool_get(date_str: str, pagesize: int = 500, retries: int = 3, timeou
         if eastmoney_guard.skip('pools'):
             return []
     except Exception:
-        pass
+        _quiet_swallow('services.ops.review', '<module>')
     params = {
         'ut': _EM_POOL_UT,
         'dpt': 'wz.ztzt',
@@ -572,7 +573,7 @@ def _em_zb_pool_get(date_str: str, pagesize: int = 500, retries: int = 3, timeou
                 from services.data import eastmoney_guard
                 eastmoney_guard.ok('pools', clear_domain=False)
             except Exception:
-                pass
+                _quiet_swallow('services.ops.review', '<module>')
             return (data.get('data') or {}).get('pool') or []
         except Exception as e:
             last_err = e
@@ -581,7 +582,7 @@ def _em_zb_pool_get(date_str: str, pagesize: int = 500, retries: int = 3, timeou
                 if not eastmoney_guard.should_retry(e):
                     break
             except Exception:
-                pass
+                _quiet_swallow('services.ops.review', '<module>')
             if attempt < retries - 1:
                 time.sleep(0.5 * (attempt + 1))
     print(f'[收评] 炸板池全部{retries}次重试失败 date={date_str} err={last_err}')
@@ -589,7 +590,7 @@ def _em_zb_pool_get(date_str: str, pagesize: int = 500, retries: int = 3, timeou
         from services.data import eastmoney_guard
         eastmoney_guard.fail('pools', last_err)
     except Exception:
-        pass
+        _quiet_swallow('services.ops.review', '<module>')
     return []
 
 
@@ -843,7 +844,7 @@ def _fallback_limit_lists(day_iso: str) -> Optional[Dict]:
         if SENTIMENT_ALT_FALLBACK:
             from services.data import sentiment_alt
             r = sentiment_alt.limit_counts()
-            if r and 'ztList' in r:
+            if r and 'ztList' in r and r.get('complete', True):
                 return {'zt': r.get('ztList') or [], 'dt': r.get('dtList') or [],
                         'source': f"{r.get('source') or 'sina_rank'}_alt"}
     except Exception as e:

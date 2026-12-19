@@ -72,19 +72,14 @@ def _prefixed(code: str) -> str:
 
 
 def eligible_codes() -> List[str]:
-    """该拿快照的清单 = 本地库有历史数据 且 在选股范围内（主板+非ST/退+市值≥下限，≈2462 只）。
+    """该拿快照的清单 = **数据范围**（本地库有历史数据 + 主板 + 非ST/退，约 3052 只）。
 
-    这里必须走 `universe.eligible_symbols()`（含市值层）而不是 `filter_symbols()`（只含主板/ST）：
-    2026-10-16 的口径统一之后，只有 2462 只才是"会进选票范围的票"，多拉的 589 只小市值
-    连海选都进不去，白占请求。
+    2026-12-14 改走 `universe.sync_symbols()`（主板+非ST，**不含市值**）：
+    快照是次日海选/流动性的原料，必须覆盖所有"可能被选"的票。原来跟市值层走，
+    市值跌破下限的票就永远没有新快照，涨回来也补不上（西安饮食 10-16 断档即此因）。
     """
-    conn = sqlite3.connect(KLINE_HISTORY_DB_PATH, timeout=30)
-    try:
-        raw = [r[0] for r in conn.execute('SELECT DISTINCT symbol FROM stock_daily').fetchall()]
-    finally:
-        conn.close()
     from services.data import universe
-    return universe.eligible_symbols(raw)
+    return universe.sync_symbols()
 
 
 def _parse_line(ln: str) -> Optional[Dict]:
@@ -264,7 +259,7 @@ def coverage(date_str: str) -> Tuple[int, int]:
     try:
         day = {r[0] for r in conn.execute(
             'SELECT DISTINCT symbol FROM stock_daily WHERE date=?', (date_str,)).fetchall()}
-        scope = set(universe.eligible_symbols())
+        scope = set(universe.sync_symbols())
     finally:
         conn.close()
     return len(day & scope), len(scope)

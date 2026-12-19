@@ -16,6 +16,7 @@ from typing import Dict, List, Optional
 
 from app.config import (BUY_RANGE_DYNAMIC_ENABLED, BUY_RANGE_BAND_BASE_PCT,
                         BUY_RANGE_BAND_MAX_PCT, BUY_RANGE_VOL_BARS, BUY_RANGE_VOL_K)
+from services.support.quiet import swallow as _quiet_swallow
 
 # 各买入时机允许的最高涨幅%（超过即视为追高，进否决清单）。
 # 数值沿用 `_build_tomorrow_plan` 一直在用的那张表，本次只是搬过来，没有改。
@@ -39,7 +40,7 @@ def _setting(key: str, default):
         if key in [s['key'] for s in app_settings.SPEC]:
             return app_settings.value(key)
     except Exception:
-        pass
+        _quiet_swallow('services.strategy.buy_range', '<module>')
     return default
 
 

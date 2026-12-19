@@ -32,6 +32,7 @@ from services.data.stock import has_delisting_risk  # 复用 ST/退市 基础过
 from services.data.trading_calendar import is_trading_day  # 休市快照"定版"判据
 
 import re as _re     # 行业名去国标码用（见 _clean_industry）
+from services.support.quiet import swallow as _quiet_swallow
 
 _EASTMONEY_CLIST = 'https://push2delay.eastmoney.com/api/qt/clist/get'
 
@@ -126,7 +127,7 @@ def _clist(fid: str, po: int, fs: str, fields: str, pz: int, pn: int = 1) -> Lis
                 if not eastmoney_guard.should_retry(e):
                     break
             except Exception:
-                pass
+                _quiet_swallow('services.data.fundflow', '<module>')
             if attempt < retries - 1:
                 time.sleep(0.5 * (attempt + 1))
     # 重试后仍失败：打印 fid/fs 便于排查，再抛出上层（异常对象带着分级信息一起上去）
@@ -423,7 +424,7 @@ def _sina_industry_map() -> Dict[str, str]:
                         "WHERE industry IS NOT NULL AND industry != ''"):
                     m[str(r['symbol']).lower()] = _clean_industry(r['industry'])
             except Exception:
-                pass      # 表还没建（没跑过同步）不算错，继续走下面的老表
+                _quiet_swallow('services.data.fundflow', '<module>')      # 表还没建（没跑过同步）不算错，继续走下面的老表
             if not m:
                 for r in conn.execute(
                         "SELECT symbol, industry FROM stock_basic_info "
@@ -943,7 +944,7 @@ async def get_fund_flow_summary(
                     if ind:
                         r['industry'] = ind
         except Exception:
-            pass
+            _quiet_swallow('services.data.fundflow', '<module>')
         return rows
 
     def _mark(block: str, src: str, ts: float):

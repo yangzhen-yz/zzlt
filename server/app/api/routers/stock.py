@@ -7,6 +7,7 @@ import requests
 from fastapi import APIRouter
 from fastapi.responses import Response
 from ..routes_state import *
+from services.support.quiet import swallow as _quiet_swallow
 
 router = APIRouter()
 
@@ -399,7 +400,7 @@ async def search_stocks_api(q: str = ''):
                     for r in results:
                         add_stock_basic_info(r['symbol'], r['name'])
                 except Exception:
-                    pass
+                    _quiet_swallow('app.api.routers.stock', '<module>')
         if not results:
             return {"success": True, "data": []}
 
@@ -413,7 +414,7 @@ async def search_stocks_api(q: str = ''):
                 if p.get('name'):
                     name_map[p['symbol'].lower()] = p['name']
         except Exception:
-            pass
+            _quiet_swallow('app.api.routers.stock', '<module>')
         for r in results:
             r['price'] = price_map.get(r['symbol'])
             # 行情名优先（修复"生益"简称显示问题）；远程回写本地库也借此纠正旧名
@@ -423,7 +424,7 @@ async def search_stocks_api(q: str = ''):
                     from db.database import add_stock_basic_info
                     add_stock_basic_info(r['symbol'], auth_name)
                 except Exception:
-                    pass
+                    _quiet_swallow('app.api.routers.stock', '<module>')
                 r['name'] = auth_name
             r.pop('rank', None)
         return {"success": True, "data": results}

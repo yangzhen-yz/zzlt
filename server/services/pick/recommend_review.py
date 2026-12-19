@@ -50,6 +50,7 @@ from app.config import KLINE_HISTORY_ENABLED, KLINE_HISTORY_DB_PATH
 from db.database import get_db_conn
 # 区间口径必须与卡片同源：复盘算的"扩展上沿"就是 buy_range 那一份算法，不能在这儿重写一遍
 from services.strategy.buy_range import buy_range, recent_volatility
+from services.support.quiet import swallow as _quiet_swallow
 
 # 复权口径校验阈值（2026-11-01 定）。改动必须同时改模块 docstring 的三条实测样本，
 # 否则半年后没人知道 20% 这个数是怎么来的。
@@ -547,7 +548,7 @@ def _setting(key: str, default):
         if key in [s['key'] for s in app_settings.SPEC]:
             return app_settings.value(key)
     except Exception:
-        pass
+        _quiet_swallow('services.pick.recommend_review', '<module>')
     return default
 
 

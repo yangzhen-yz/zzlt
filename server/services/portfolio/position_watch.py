@@ -39,6 +39,7 @@ from services.support.push_channel import send_to_user
 import services.support.push_channel as pc
 from services.strategy.sentiment import get_sentiment
 from services.data.trading_calendar import get_session_phase, is_trading_day
+from services.support.quiet import swallow as _quiet_swallow
 
 # 需要主动叫醒的动作（与 action_desk._URGENT_ACTIONS 同一集合；giveback 是"还能救"的早提醒）
 _ALERT_ACTIONS = {
@@ -99,7 +100,7 @@ def _unmark(date_str: str, user_id: int, symbol: str, kind: str):
         conn.commit()
         conn.close()
     except Exception:
-        pass
+        _quiet_swallow('services.portfolio.position_watch', '<module>')
 
 
 def _in_window(now: datetime) -> bool:

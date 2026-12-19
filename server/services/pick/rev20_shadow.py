@@ -15,6 +15,7 @@
 """
 import sqlite3
 from typing import Dict, List
+from services.support.quiet import swallow as _quiet_swallow
 
 
 def enabled() -> bool:
@@ -25,7 +26,7 @@ def enabled() -> bool:
         if v is not None:
             return bool(v)
     except Exception:
-        pass
+        _quiet_swallow('services.pick.rev20_shadow', '<module>')
     from app.config import RECOMMEND_REV20_SHADOW_ENABLED
     return bool(RECOMMEND_REV20_SHADOW_ENABLED)
 
@@ -80,7 +81,7 @@ def _raw_map(symbols: List[str]) -> Dict[str, Dict]:
             closes.append(float(close))
             vols.append(float(vol))
         except (TypeError, ValueError):
-            pass
+            _quiet_swallow('services.pick.rev20_shadow', '<module>')
     return out
 
 

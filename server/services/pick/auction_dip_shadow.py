@@ -39,6 +39,7 @@
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
+from services.support.quiet import swallow as _quiet_swallow
 
 FEE_PCT = 0.152           # 往返费用近似：佣金万五×2 + 卖出印花万五 + 双边过户万0.1
 BUYABLE_GAP_MAX = 7.0     # 保守可成交上界：gap≥7% 常买不到竞价价（与 analysis_out 探针同口径）
@@ -59,7 +60,7 @@ def enabled() -> bool:
         if v is not None:
             return bool(v)
     except Exception:
-        pass
+        _quiet_swallow('services.pick.auction_dip_shadow', '<module>')
     from app.config import AUCTION_DIP_SHADOW_ENABLED
     return bool(AUCTION_DIP_SHADOW_ENABLED)
 
@@ -627,7 +628,7 @@ def evaluate(min_days: int = MIN_DAYS, forward_from: Optional[str] = None) -> Di
                     'SELECT COUNT(*) FROM auction_snapshot WHERE trade_date=?',
                     (d,)).fetchone()[0])
             except Exception:
-                pass
+                _quiet_swallow('services.pick.auction_dip_shadow', '<module>')
         out['bench_scope_by_day'] = scope
         steps, prev = [], None
         for d in sorted(scope):

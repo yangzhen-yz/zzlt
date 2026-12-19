@@ -43,6 +43,10 @@ from services.data import market_cap as mc         # noqa: E402
 
 mc.KLINE_HISTORY_DB_PATH = _TMP                    # 市值表在 history_kline.db，自测指到临时库
 mc._CAP_CACHE = None
+# 2026-12-14：取数主路已换成腾讯批量（market_cap_tencent_selftest 守），本自测守的是
+# **东财停调之后那一段备链**，所以必须把腾讯主路关掉才能验到它；否则 refresh() 在
+# 腾讯分支就返回了，下面的"新浪翻页/单位换算/不写空表"一条都跑不到。
+mc.MARKET_CAP_TENCENT_BATCH = False
 
 PASS, FAIL = [], []
 

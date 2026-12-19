@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from typing import Dict, Optional
+from services.support.quiet import swallow as _quiet_swallow
 
 
 def _set(key: str, cfg_name: str, default):
@@ -272,7 +273,7 @@ def gather_sell_context(symbol: str, quote: Optional[dict] = None) -> Dict:
                 out['vol_yest'] = vol_yest
     except Exception:
         # 任何取数异常都不应让卖出判定误触发：保持默认空值
-        pass
+        _quiet_swallow('services.portfolio.exit_rules', '<module>')
     return out
 
 

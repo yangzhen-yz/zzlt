@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 from services.data.universe import is_st_name
 
@@ -87,24 +87,49 @@ def _limit_ratio(symbol: str, name: str) -> float:
     return 0.10
 
 
-def _sweep(sort: str, asc: int, pages: int) -> List[Dict]:
-    """新浪排行分页（每页 100 只，按 sort 字段、asc 方向）。"""
+def _sweep_ex(sort: str, asc: int, pages: int) -> Tuple[List[Dict], bool]:
+    """新浪排行分页，并返回「是否完整」——2026-12-19 加。
+
+    `_sina_rank_page` 请求失败返回 []，与「已经翻到底」长得一模一样。原实现遇到空页
+    就 break，截断的结果被当成全市场：12-18 日志里备源宽度出现「涨1645/跌0」「涨0/跌0」，
+    涨跌停候选也可能少半截。这里把两种结束区分开：
+      · 某页不足 100 条 → 正常到底，complete=True；
+      · 某页返回 0 条且前面已拿到满页 → 视为失败/截断，complete=False
+        （市场总数恰好是 100 的整数倍才会误判，A 股约 4900 只，可忽略）；
+      · 翻满 pages 页且每页都是满页 → 只代表「请求页数全拿到」，是否覆盖全市场由调用方判断。
+    """
     from services.data.fundflow import _sina_rank_page
     rows: List[Dict] = []
+    complete = False
     for pg in range(1, pages + 1):
         page = _sina_rank_page(sort, asc, pg)
         if not page:
+            complete = bool(rows) and len(rows) % 100 != 0
             break
         rows.extend(page)
         if len(page) < 100:
+            complete = True
             break
-    return rows
+    else:
+        complete = True
+    return rows, complete
+
+
+def _sweep(sort: str, asc: int, pages: int) -> List[Dict]:
+    """新浪排行分页（每页 100 只，按 sort 字段、asc 方向）。旧签名保留给只要数据的调用方。"""
+    return _sweep_ex(sort, asc, pages)[0]
 
 
 async def _sweep_async(sort: str, asc: int, pages: int) -> List[Dict]:
     """排行分页是同步 requests，放线程里跑，别冻住事件循环（情绪快循环在 asyncio 里）。"""
     import asyncio
     return await asyncio.to_thread(_sweep, sort, asc, pages)
+
+
+async def _sweep_ex_async(sort: str, asc: int, pages: int) -> Tuple[List[Dict], bool]:
+    """_sweep_ex 的异步版（2026-12-19）：给 limit_counts_async 带完整性标记。"""
+    import asyncio
+    return await asyncio.to_thread(_sweep_ex, sort, asc, pages)
 
 
 def _plausible(row: Dict, up: bool) -> bool:
@@ -199,7 +224,7 @@ def _payload(zt: List[Dict], dt: List[Dict], st_zt: List[Dict],
     `limitUpInclSt`/`limitDownInclSt` 与 `stExcluded` 只为"口径变更前后"的对照与复核而留，
     接线上情绪值时**只许读** limitUp/limitDown，别拿含 ST 的数去算分数。
     """
-    return {
+    out = {
         'source': SOURCE,
         'excludeSt': True,
         'limitUp': len(zt),
@@ -212,6 +237,11 @@ def _payload(zt: List[Dict], dt: List[Dict], st_zt: List[Dict],
                        'names': [x['n'] for x in st_zt + st_dt]},
         'scanned': scanned,
     }
+    if 'complete' in scanned:
+        # 2026-12-19：分页完整性提升到顶层，调用方直接读 r['complete']；
+        # 放在 scanned 里会漏判（旧调用方只认顶层键）。
+        out['complete'] = bool(scanned['complete'])
+    return out
 
 
 def limit_counts() -> Dict:
@@ -221,8 +251,12 @@ def limit_counts() -> Dict:
     ST 候选仍会被扫到，但只用来算"剔除前"的对照数，不会出现在 ztList/dtList 里。
     """
     import asyncio
-    up = _sweep('changeratio', 0, UP_PAGES)
-    down = _sweep('changeratio', 1, DOWN_PAGES)
+    up, up_ok = _sweep_ex('changeratio', 0, UP_PAGES)
+    down, down_ok = _sweep_ex('changeratio', 1, DOWN_PAGES)
+    complete = bool(up_ok and down_ok)
+    if not complete:
+        print(f'[新浪备源] 涨跌停候选扫描不完整（涨{len(up)}/跌{len(down)}，complete={complete}），'
+              f'本结果可能少计，调用方应降级')
     cand = [r for r in up if _is_stock(r.get('symbol')) and _plausible(r, True)] \
         + [r for r in down if _is_stock(r.get('symbol')) and _plausible(r, False)]
     syms = [r['symbol'] for r in cand]
@@ -240,13 +274,18 @@ def limit_counts() -> Dict:
         'up': len(up), 'down': len(down), 'cand': len(cand),
         'stCand': sum(1 for r in cand if is_st(r.get('name') or '')),
         'prevCloseGot': len(quotes),
+        'complete': complete,
     })
 
 
 async def limit_counts_async() -> Dict:
     """异步版（给情绪快循环用）：候选昨收走 `fetch_with_retry`；口径同上，已剔除 ST。"""
-    up = await _sweep_async('changeratio', 0, UP_PAGES)
-    down = await _sweep_async('changeratio', 1, DOWN_PAGES)
+    up, up_ok = await _sweep_ex_async('changeratio', 0, UP_PAGES)
+    down, down_ok = await _sweep_ex_async('changeratio', 1, DOWN_PAGES)
+    complete = bool(up_ok and down_ok)
+    if not complete:
+        print(f'[新浪备源] 涨跌停候选扫描不完整（涨{len(up)}/跌{len(down)}，complete={complete}），'
+              f'本结果可能少计，调用方应降级')
     cand = [r for r in up if _is_stock(r.get('symbol')) and _plausible(r, True)] \
         + [r for r in down if _is_stock(r.get('symbol')) and _plausible(r, False)]
     quotes = await _prev_close_map([r['symbol'] for r in cand])
@@ -255,6 +294,7 @@ async def limit_counts_async() -> Dict:
         'up': len(up), 'down': len(down), 'cand': len(cand),
         'stCand': sum(1 for r in cand if is_st(r.get('name') or '')),
         'prevCloseGot': len(quotes),
+        'complete': complete,
     })
 
 
@@ -270,7 +310,17 @@ def market_breadth(force: bool = False) -> Dict:
     with _lock:
         if not force and _breadth_cache['value'] and now - _breadth_cache['ts'] < BREADTH_TTL:
             return dict(_breadth_cache['value'], cached=True)
-    rows_all = _sweep('changeratio', 0, BREADTH_PAGES)
+    rows_all, complete = _sweep_ex('changeratio', 0, BREADTH_PAGES)
+    # 2026-12-19：截断/没翻到底不能当全市场——宁可交回旧值或「不可用」，
+    # 也不产出「涨1645/跌0」这种把情绪分带偏的假宽度（12-18 日志实测出现过）。
+    if not complete or len(rows_all) >= BREADTH_PAGES * 100:
+        print(f'[新浪备源] 涨跌家数扫描不完整（拿到 {len(rows_all)} 行，complete={complete}），本轮不采用')
+        with _lock:
+            old = _breadth_cache['value']
+        if old:
+            return dict(old, cached=True, stale=True)
+        return {'source': SOURCE, 'excludeSt': True, 'riseCount': None, 'fallCount': None,
+                'flatCount': None, 'total': 0, 'error': 'sweep_incomplete'}
     stocks = [r for r in rows_all if _is_stock(r.get('symbol'))]
     rows = [r for r in stocks if not is_st(r.get('name') or '')]
     rise = sum(1 for r in rows if float(r.get('changeratio') or 0) > 0)

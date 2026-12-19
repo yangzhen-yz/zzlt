@@ -57,6 +57,7 @@ def invalidate_cache() -> None:
     global _CACHE_EPOCH
     _CACHE_EPOCH += 1
     _SCOPE_CACHE['value'] = []
+    _SYNC_CACHE['value'] = []
     _SELECTABLE_CACHE['value'] = []
     _EXCLUDED_CACHE.update(ts=0.0, value=set())
 
@@ -159,6 +160,8 @@ def _db_symbols() -> List[str]:
 
 _SCOPE_CACHE = {'ts': 0.0, 'value': []}
 _SCOPE_TTL = 600.0      # 选股范围一天只会因"新股上市/市值刷新"变一次，10 分钟缓存足够新
+_SYNC_CACHE = {'ts': 0.0, 'value': []}
+_SYNC_TTL = 600.0       # 数据范围同节奏
 _SELECTABLE_CACHE = {'ts': 0.0, 'value': []}
 _SELECTABLE_TTL = 600.0  # 选票范围同节奏（2026-10-17：/api/settings 每次要算 5s，加结果缓存）
 
@@ -195,6 +198,29 @@ def _clear_liq_degrade() -> None:
 def liq_degrade_status() -> dict:
     """给页面/自测读当前降级状态（影子式可观测，不参与选股）。"""
     return dict(_LIQ_DEGRADE)
+
+
+def sync_symbols() -> list:
+    """**数据范围**（日K同步清单 / 覆盖率分母 / 收盘快照 / 流动性统计）= 主板 + 非ST/退，**不看市值**。
+
+    2026-12-14 与选票范围解耦（用户「西安饮食这类票你发现不了吗」）：
+    市值是"能不能买"的条件，不是"要不要存数据"的条件。原行为是市值跌破下限就冻结增量
+    同步，而市值又只能从外部接口逐只拉——结果是**涨回来的票永远回不来**：西安饮食 10-16
+    起断档，12-07 涨停时它自己的数据已显示总市值 35.8 亿（>35 亿门槛），市值表却还停在
+    32.5 亿，于是继续被挡；同日实测 50 只同类（旧市值 <35 亿、按现价已 ≥35 亿）。
+    这与文档里"别让流动性条件去管同步清单"是同一条原则：会来回波动的条件不能管历史序列。
+
+    只保留 `UNIVERSE_MAIN_BOARD_ONLY` / `UNIVERSE_EXCLUDE_ST` 两条**稳定**条件——
+    主板与 ST 状态不会因为一天的涨跌来回翻。市值/流动性/价位全部下沉到选票层。
+    """
+    import time as _time
+    if _SYNC_CACHE['value'] and _time.time() - _SYNC_CACHE['ts'] < _SYNC_TTL:
+        return list(_SYNC_CACHE['value'])
+    _t = _time.time()
+    result = sorted(filter_symbols(_db_symbols()))
+    _mark_step('数据范围(不含市值)', _time.time() - _t)
+    _SYNC_CACHE.update(ts=_time.time(), value=result)
+    return list(result)
 
 
 def eligible_symbols(symbols: Optional[Iterable[str]] = None) -> list:

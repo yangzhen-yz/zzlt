@@ -1,6 +1,7 @@
 """DAL domain: schema / migrations (DB bootstrap)."""
 
 from ..dal_state import *
+from services.support.quiet import swallow as _quiet_swallow
 
 def _prepare_ts_migration(cursor):
     """迁移第 1 步（在 CREATE TABLE 之前调用）：
@@ -407,16 +408,16 @@ def init_db():
         try:
             cursor.execute('ALTER TABLE hot_search_ranking ADD COLUMN hot_rank INTEGER DEFAULT 0')
         except Exception:
-            pass
+            _quiet_swallow('db.dal.schema', 'init_db')
         try:
             cursor.execute('ALTER TABLE trend_scan_results DROP COLUMN hot_rank')
         except Exception:
-            pass
+            _quiet_swallow('db.dal.schema', 'init_db')
         # 行业中性化：stock_basic_info 表增加 industry 列
         try:
             cursor.execute('ALTER TABLE stock_basic_info ADD COLUMN industry TEXT DEFAULT ""')
         except Exception:
-            pass  # 列已存在
+            _quiet_swallow('db.dal.schema', 'init_db')
         # 回测因子补全：strategy_predict_records 表增加 position/main_capital_inflow/holder_structure 列
         # 原表只有 7 个旧因子字段，导致 _adjust_weights 跳过这 3 个因子，sample_count 永远为 0
         for _col, _type in [('position', 'REAL DEFAULT 0'),
@@ -425,7 +426,7 @@ def init_db():
             try:
                 cursor.execute(f'ALTER TABLE strategy_predict_records ADD COLUMN {_col} {_type}')
             except Exception:
-                pass  # 列已存在
+                _quiet_swallow('db.dal.schema', 'init_db')
         # 股东人数筹码面数据表（2026-07-06）
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS stock_holder_num (
@@ -494,6 +495,24 @@ def init_db():
         cursor.execute('''
             CREATE INDEX IF NOT EXISTS idx_theme_member_daily
             ON theme_member_daily (theme, date)''')
+        # 2026-12-14（响应速度 P0）：补两条索引，让 hot_chains 的两条查询不再全表扫描。
+        # 起因：原有索引前导列都是 theme，而 services/ops/hot_chains.py 有两条查询只按
+        # date / symbol 过滤（`WHERE date=? AND symbol IN (...)`、
+        # `WHERE symbol IN (...)`），实测 **SCAN 全表 16.7 万行**。
+        # 实测（12-14 收盘后真库，8 只票）：
+        #   date= + symbol IN  ：126.0 ms → 0.3 ms（先只加 (date,symbol) 时是 1.0 ms，
+        #                        但那条会让第二条查询从 45.5 ms 退化到 88.0 ms——规划器
+        #                        拿它当覆盖扫描用，所以必须两条都给）
+        #   symbol IN 取 MAX(date)：45.5 ms → 0.1 ms
+        #   对照 theme= + date>=  ：0.8 ms → 0.2 ms（三条全部是 SEARCH）
+        # 这张表每天按「主题×成分股」增长，不补只会越来越慢。
+        # 守卫见 scripts/theme_member_index_selftest.py（查询计划必须 SEARCH，不许 SCAN）。
+        cursor.execute('''
+            CREATE INDEX IF NOT EXISTS idx_theme_member_date_sym
+            ON theme_member_daily (date, symbol)''')
+        cursor.execute('''
+            CREATE INDEX IF NOT EXISTS idx_theme_member_sym_date
+            ON theme_member_daily (symbol, date)''')
         # 财联社四池逐票日表（2026-10-31，影子）：涨停/连板/炸板/跌停各存一份。
         # 用途是"题材梯队"落档与后续一周对照；财联社网页接口不支持历史日期，
         # 所以只能从上线当天起逐日留档，不做回填。pool 值沿用接口名：
@@ -726,7 +745,7 @@ def init_db():
             try:
                 cursor.execute(f'ALTER TABLE trend_backtest_records ADD COLUMN {dim_col} REAL DEFAULT NULL')
             except Exception:
-                pass  # 列已存在
+                _quiet_swallow('db.dal.schema', 'init_db')
         # 收评表补充字段（2026-07-30 新增 ai_analysis_json、limit_up_count/limit_down_count；
         # 2026-09-04 新增 sentiment_cycle_json；2026-10-14 新增 focus_meta_json —— 明日关注的
         # 整篮子预期胜率与"被过滤掉几只"，不落库的话前端刷新一次就再也算不出 dropped）
@@ -737,17 +756,17 @@ def init_db():
             try:
                 cursor.execute(f'ALTER TABLE daily_market_reviews ADD COLUMN {col} TEXT')
             except Exception:
-                pass  # 列已存在
+                _quiet_swallow('db.dal.schema', 'init_db')
         for col in ['limit_up_count', 'limit_down_count']:
             try:
                 cursor.execute(f'ALTER TABLE daily_market_reviews ADD COLUMN {col} INTEGER')
             except Exception:
-                pass  # 列已存在
+                _quiet_swallow('db.dal.schema', 'init_db')
         # 推荐记录表：买入时机（2026-10-12 新增，JSON: {"type","label","note"}）
         try:
             cursor.execute("ALTER TABLE daily_recommendations ADD COLUMN buy_timing TEXT DEFAULT ''")
         except Exception:
-            pass  # 列已存在
+            _quiet_swallow('db.dal.schema', 'init_db')
         # 用户持仓表（2026-10-12 新增，持仓管理+仓位配置功能）
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS user_positions (

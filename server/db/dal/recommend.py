@@ -1,6 +1,7 @@
 """DAL domain: recommend."""
 
 from ..dal_state import *
+from services.support.quiet import swallow as _quiet_swallow
 
 def _row_to_recommendation(row) -> Dict:
     """daily_recommendations 单行 → 前端推荐 dict（load_daily_recommendations 与行动台共用）"""
@@ -177,7 +178,7 @@ def save_daily_recommendations(daily_recommendations: List[Dict],
                         try:
                             _new_scores.append(float(_r.get('score') or 0))
                         except (TypeError, ValueError):
-                            pass
+                            _quiet_swallow('db.dal.recommend', '<module>')
                     _new_max = max(_new_scores) if _new_scores else 0.0
                     _new_all_cash = bool(recs) and all(_r.get('isCash') for _r in recs)
                     _prev_rows = cursor.execute(
@@ -192,7 +193,7 @@ def save_daily_recommendations(daily_recommendations: List[Dict],
                         try:
                             _prev_scores.append(float(_r[1] or 0))
                         except (TypeError, ValueError):
-                            pass
+                            _quiet_swallow('db.dal.recommend', '<module>')
                     _prev_max = max(_prev_scores) if _prev_scores else None
                     _prev_has_cash = any(str(r[0] or '').upper() == 'CASH'
                                          for r in _prev_rows)

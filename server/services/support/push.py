@@ -33,9 +33,10 @@ from app.config import (WECOM_PUSH_ENABLED, WECOM_AIBOT_ENABLED, WECOM_CLI_CHAT_
                         WECOM_PUSH_MIN_GAIN, WECOM_PUSH_MIN_VOL_RATIO, WECOM_PUSH_MAX_CHANGE,
                         WECOM_PUSH_SCAN_RECOMMEND_POOL, WECOM_PUSH_POOL_TOP_N, WECOM_PUSH_REC_TOP_N,
                         WECOM_PUSH_DAILY_LIMIT, WECOM_PUSH_MATRIX_VETO, WECOM_PUSH_MATRIX_LABEL,
-                        WECOM_PUSH_EXIT_NOTE,
+                        WECOM_PUSH_EXIT_NOTE, WECOM_PUSH_OVERPRICE_NOTE,
                         WECOM_PUSH_APPLY_LOSER_BLACKLIST)
 from db.database import load_user_scan_pool, get_db_conn
+from services.support.quiet import swallow as _quiet_swallow
 
 SCAN_API_BASE = 'http://127.0.0.1:3003/api/hot-stocks-scan'
 
@@ -646,7 +647,15 @@ def pushed_today(date_str: str) -> int:
 
 # ---------- 去重（当天每只票只推一次） ----------
 
+_ENSURE_DONE: Dict[str, bool] = {'ok': False}
+
+
 def _ensure_table():
+    # 2026-12-15：原来每轮推送（60s）都无条件执行两次 ALTER TABLE ADD COLUMN，
+    # 列已存在必抛 OperationalError，被静默日志收成每天约 2800 行噪声、还白占写连接。
+    # 现在：进程内成功一次就跳过；真需要补列时先用 PRAGMA table_info 判存在再 ALTER。
+    if _ENSURE_DONE['ok']:
+        return
     try:
         conn = get_db_conn(wait_for_lock=True)
         conn.execute('''CREATE TABLE IF NOT EXISTS push_sent_log (
@@ -657,13 +666,17 @@ def _ensure_table():
         )''')
         # 2026-11-03 补两列：score=推送时的评分，channel=哪条推送链（达标即推/龙头/主推送…）。
         # 老行为 NULL；CREATE TABLE IF NOT EXISTS 不会加列，只能逐个 ALTER 兼容已存在的库。
+        existing = {r[1] for r in conn.execute('PRAGMA table_info(push_sent_log)').fetchall()}
         for col, ddl in (('score', 'REAL'), ('channel', 'TEXT')):
+            if col in existing:
+                continue
             try:
                 conn.execute(f'ALTER TABLE push_sent_log ADD COLUMN {col} {ddl}')
             except Exception:
-                pass  # 列已存在
+                _quiet_swallow('services.support.push', '_ensure_table')
         conn.commit()
         conn.close()
+        _ENSURE_DONE['ok'] = True
     except Exception as e:
         print(f'[推送] 初始化去重表失败: {e}')
 
@@ -696,6 +709,14 @@ def _mark_pushed(date_str: str, symbol: str, score=None, channel: str = 'screene
 
 # ---------- 推送内容格式化 ----------
 
+def _num(v):
+    """把接口里的数字安全转成 float；转不了返回 None（绝不把 None 当 0 写进文案）。"""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def _fmt_markdown(stocks: list, title: str) -> str:
     lines = [f'**{title}**', '', f'扫描时间 {datetime.now():%H:%M:%S}，共 {len(stocks)} 只达标：', '']
     for i, s in enumerate(stocks, 1):
@@ -709,6 +730,18 @@ def _fmt_markdown(stocks: list, title: str) -> str:
         lines.append(f'{i}. **{name}**（{code}）')
         lines.append(f'   💰 现价 {price}｜涨幅 {change}%｜评分 {score}')
         lines.append(f'   🎯 预期涨幅 {gain:.1f}%｜量比 {vr:.1f}')
+        if WECOM_PUSH_OVERPRICE_NOTE:
+            # 2026-12-14 P0-2b：把"现价 vs 买入上限"写进推送——只补文案，**不拦任何一只**。
+            # 口径与推荐卡同源（buySellPoints.buyTiming.overPct / buyHigh）；缺任一值就不写这行。
+            _t = (s.get('buySellPoints') or {}).get('buyTiming') or {}
+            _over = _num(_t.get('overPct'))
+            _bh = _num(_t.get('buyHigh'))
+            if _over is not None and _bh:
+                if _over > 0:
+                    lines.append(f'   ⚠️ 现价已高于买入上限 {_bh:g}（超价 {_over:g}%）：'
+                                 f'按纪律只挂单等回落，不追现价')
+                else:
+                    lines.append(f'   ✅ 现价在买入区间内（买入上限 {_bh:g}）')
         if WECOM_PUSH_EXIT_NOTE:
             # 2026-11-11 方向 1：默认出口写进推送，不留给临场决定（与推荐卡 exitNote 同口径）。
             lines.append('   🚪 默认出口：次日 9:15-9:25 竞价挂卖、开盘即走，不默认拿到次日收盘')

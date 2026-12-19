@@ -611,6 +611,49 @@ SPEC: List[Dict[str, Any]] = [
         'impact': None,
     },
     {
+        'key': 'sim_replace_on_diagnosis', 'cfg': 'SIM_REPLACE_ON_DIAGNOSIS', 'kind': 'bool',
+        'label': '诊断卖出当天视为腾出名额', 'group': '模拟盘', 'live': True,
+        'note': '打开：诊断给出卖出建议的持仓当天即视为腾出名额，允许同批生成一笔新买入'
+                '（否则持仓满 3 只时新票永远进不来）。关掉＝回到改造前（只数不降）。'
+                '2026-12-19 补登记：此前只在 config 有默认值，配置页读不到，每次生成建议'
+                '都会在日志里记一条 KeyError 静默异常',
+        'impact': None,
+    },
+    {
+        'key': 'sim_buy_dedupe_by_day', 'cfg': 'SIM_BUY_DEDUPE_BY_DAY', 'kind': 'bool',
+        'label': '模拟盘买入建议按「当日」去重', 'group': '模拟盘', 'live': True,
+        'note': '打开：买入侧去重键只看当天（同一信号源当天已生成/已成交过才跳过）；'
+                '关掉＝回到改造前按全部历史去重（卖出的票永不复买）。'
+                '2026-12-19 补登记，原因同 sim_replace_on_diagnosis',
+        'impact': None,
+    },
+    {
+        'key': 'sim_sell_before_buy', 'cfg': 'SIM_SELL_BEFORE_BUY', 'kind': 'bool',
+        'label': '模拟盘撮合先卖后买', 'group': '模拟盘', 'live': True,
+        'note': '打开：执行建议时先卖后买，卖出回笼的资金/腾出的名额可当场用于新买入；'
+                '关掉＝回到先买后卖（买入检查时仍占着旧仓位/旧资金）。'
+                '2026-12-19 补登记，原因同 sim_replace_on_diagnosis',
+        'impact': None,
+    },
+    {
+        'key': 'sim_recommend_live_anchor', 'cfg': 'SIM_RECOMMEND_LIVE_ANCHOR', 'kind': 'bool',
+        'label': '智能推荐买点改用「推荐时现价」作锚', 'group': '模拟盘', 'live': True,
+        'note': '原口径：实时价≤低吸买价×(1+3%) 才买；强势票回踩不到低吸价就永远买不到。'
+                '打开后：触发锚换成推荐生成时的现价，上限＝现价×(1+下面的容忍%)，属"有限追高"。'
+                '涨停票仍是「竞价关注」、当日不追，不受本开关影响。关掉＝逐字节回到原低吸口径。'
+                '策略试错项：若追高胜率恶化，关掉或调小容忍% 即可回退',
+        'impact': None,
+    },
+    {
+        'key': 'sim_recommend_live_tol_pct', 'cfg': 'SIM_RECOMMEND_LIVE_TOL_PCT', 'kind': 'float',
+        'label': '现价锚追高容忍（%）', 'group': '模拟盘', 'live': True,
+        'min': 0, 'max': 10, 'step': 0.5, 'unit': '%',
+        'note': '现价锚口径下的触发上限＝推荐时现价×(1+本值%)。默认 5：模塑科技 12-17 现价锚 18.39'
+                ' → 上限 19.31，回落到 +7%(19.09) 可买、封板 +10%(19.62) 不买。'
+                '调 0＝只允许不高于推荐现价才买；调大＝更敢追，但追高风险自负',
+        'impact': None,
+    },
+    {
         'key': 'exit_seal_shadow_enabled', 'cfg': 'EXIT_SEAL_SHADOW_ENABLED', 'kind': 'bool',
         'label': '出口分叉影子：封住拿隔夜/没封住当天走', 'group': '卖出规则', 'live': True,
         'note': '每天 20:35（日K五批同步之后）把当天推荐的三条出口（拿隔夜 / 当天收盘走 / 分叉）各算一遍落 '
@@ -638,6 +681,18 @@ SPEC: List[Dict[str, Any]] = [
                 '不改评分/门槛/文案**；裁决按日配对：≥20 个放行组与被拦组当天都有样本的交易日、'
                 '放行组净均值−被拦组净均值≥0.5pp、按日 t≥2（影子台账第 22 条）。'
                 '关掉＝不建表不写行，推送链路逐字节等于没这项',
+        'impact': None,
+    },
+    {
+        'key': 'seal_confirm_shadow_enabled', 'cfg': 'SEAL_CONFIRM_SHADOW_ENABLED', 'kind': 'bool',
+        'label': '封板确认腿影子（收盘封死 / 炸板 / 未触板 三态）', 'group': '数据与门槛', 'live': True,
+        'note': '每天 20:55 把当天每条推荐按「收盘封死 / 触板未封住（炸板）/ 未触板」三态拆开，'
+                '落 seal_confirm_shadow，各算两条腿（推荐价→当日收盘、推荐价→次日开盘）。'
+                '量的是**入口**侧：炸板票该不该从推荐里剔掉（12-14 实测炸板 n=25 −2.015%/胜率 16.0%）。'
+                '**只记录，不改候选/评分/门槛/推送/出口文案**。判据预注册：可成交集（炸板+未触板）内比'
+                '「剔除炸板」与「现状」，≥20 个配对日且 按日配对差 ≥0.30pp 且 按日 t≥2；'
+                '封死组买不到，只描述不进判据；裁决必须传 forward_from＝改造后首个交易日。'
+                '关掉＝不建表不写行，推荐链路逐字节等于没这项',
         'impact': None,
     },
     {

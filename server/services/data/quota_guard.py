@@ -28,6 +28,7 @@ import json
 import threading
 import time
 from datetime import datetime
+from services.support.quiet import swallow as _quiet_swallow
 
 # ========== 逻辑源 → 主机优先级（[主, 备1, 备2...]） ==========
 # 调用方只说逻辑源名，不直接写死主机；切源/加备源只改这里。
@@ -82,7 +83,7 @@ def _load() -> None:
             if doc.get('date') == _date:
                 _counters = {k: int(v) for k, v in (doc.get('counters') or {}).items()}
     except Exception:
-        pass
+        _quiet_swallow('services.data.quota_guard', '<module>')
 
 
 def _persist() -> None:
@@ -95,7 +96,7 @@ def _persist() -> None:
         os.replace(tmp, _STATE_FILE)
         _last_persist = time.time()
     except Exception:
-        pass
+        _quiet_swallow('services.data.quota_guard', '<module>')
 
 
 _load()

@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Sequence
 
 from db.database import get_db_conn
+from services.support.quiet import swallow as _quiet_swallow
 
 TABLE = 'intraday_dragon_minute'
 
@@ -43,7 +44,7 @@ def ensure_tables(conn=None) -> None:
             try:
                 c.close()
             except Exception:
-                pass
+                _quiet_swallow('services.pick.dragon_minute_store', '<module>')
 
 
 def save_minute(trade_date: str, symbol: str, bars: Sequence[Dict], conn=None) -> int:
@@ -71,7 +72,7 @@ def save_minute(trade_date: str, symbol: str, bars: Sequence[Dict], conn=None) -
             try:
                 c.close()
             except Exception:
-                pass
+                _quiet_swallow('services.pick.dragon_minute_store', '<module>')
 
 
 def load_minute(trade_date: str, symbol: str, conn=None) -> Optional[List[Dict]]:
@@ -96,7 +97,7 @@ def load_minute(trade_date: str, symbol: str, conn=None) -> Optional[List[Dict]]
             try:
                 c.close()
             except Exception:
-                pass
+                _quiet_swallow('services.pick.dragon_minute_store', '<module>')
 
 
 def scan_existing(trade_date: Optional[str] = None, conn=None) -> List[str]:
@@ -123,4 +124,4 @@ def scan_existing(trade_date: Optional[str] = None, conn=None) -> List[str]:
             try:
                 c.close()
             except Exception:
-                pass
+                _quiet_swallow('services.pick.dragon_minute_store', '<module>')

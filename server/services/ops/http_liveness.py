@@ -84,6 +84,7 @@ from app.config import (HTTP_LIVENESS_ENABLED, HTTP_LIVENESS_FAIL_STREAK,
                         HTTP_LIVENESS_INTERVAL_SEC, HTTP_LIVENESS_PATH,
                         HTTP_LIVENESS_PORT, HTTP_LIVENESS_START_GRACE_SEC,
                         HTTP_LIVENESS_TIMEOUT_SEC, WECOM_OPS_NOTIFY_DAILY_LIMIT)
+from services.support.quiet import swallow as _quiet_swallow
 
 __all__ = ['probe', 'check_once', 'handle', 'start_watchdog', 'stop_watchdog',
            'is_enabled', 'state_snapshot']
@@ -121,7 +122,7 @@ def _cfg(key: str, default: Any) -> Any:
             if v is not None:
                 return v
     except Exception:
-        pass
+        _quiet_swallow('services.ops.http_liveness', '<module>')
     import app.config as _cfg_mod
     return getattr(_cfg_mod, key.upper(), default)
 
@@ -238,7 +239,7 @@ def probe(timeout_sec: Optional[float] = None) -> Dict[str, Any]:
         try:
             conn.close()
         except Exception:
-            pass
+            _quiet_swallow('services.ops.http_liveness', '<module>')
     return _finish(out, t0)
 
 
@@ -447,7 +448,7 @@ def _cancel_own_flag() -> bool:
             return True
         print('[后端自愈] 重启标志的内容已被别的写入方改过，不撤销（保留对方意图）')
     except FileNotFoundError:
-        pass                    # 看护已经消费掉了
+        _quiet_swallow('services.ops.http_liveness', '<module>')                    # 看护已经消费掉了
     except Exception as e:
         print(f'[后端自愈] 撤销标志时读文件失败（保留不删）: {type(e).__name__}: {e}')
     finally:
@@ -526,7 +527,7 @@ def _watchdog_loop(interval_sec: float) -> None:
                 print(f'[后端自愈] 观察线程本轮异常（不影响下一轮）: {type(e).__name__}: {e}')
                 time.sleep(interval_sec)
             except Exception:
-                pass
+                _quiet_swallow('services.ops.http_liveness', '<module>')
 
 
 def stop_watchdog() -> bool:

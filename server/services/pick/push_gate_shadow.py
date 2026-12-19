@@ -28,6 +28,13 @@
     不会把"被拦组恰好都在大跌日推"误当成闸门有效。判据预注册在 `evaluate()`：
     ≥20 个配对交易日、差值≥+0.5pp、按日聚类 t≥2，三条全过才提"接进推送过滤"，
     否则延长或回退，**不降门槛**。胜率只展示不进判据（目标是单笔期望不是胜率）。
+  · **2026-12-14 P0-2a 补**：上面这套二进制判据在真库里**结构上产不出配对日**——
+    20 行全是 `would_block=1`（推送那一刻现价恒高于买入上限，实测超价 1.0~2.16%），
+    放行组永远为空。所以新增**同日 median split** 作主判据（`primary='median_split'`）：
+    当天 ≥2 条且超价不全相等就切成低/高两组，逐日算低−高。旧二进制结果**原样保留**
+    （`allowed/blocked/paired/pass/checks` 一字未改），`binary_dead` 标出它是否已失效。
+    门槛沿用 20 配对日 / 0.5pp / t≥2，**裁决必须传 `forward_from`＝改造后首个交易日**
+    （改造前那 11 笔是样本内基线，不进钟）。分档 `over_bucket()` 只用于分层展示。
   · 读写严格分段：先把待补行/日K全读进内存并关连接，再开写连接即写即提交——
     11-03"事务内等外部 IO 锁死全库"的教训不在这条新链路上重演。
   · 样本钟慢：盘中达标推送每天最多 6 只（push_daily_limit），还要两组当天都有样本才计一个配对日，
@@ -37,11 +44,13 @@
 关掉时一个字段都不写，推送链路逐字节等于改造前。
 """
 import sqlite3
+import statistics
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
 # 复用竞价低吸臂的日K只读与按日聚类（同一把尺子，不另起一套）
 from services.pick.auction_dip_shadow import _read_bars, cluster_stats, KLINE_PAD_DAYS
+from services.support.quiet import swallow as _quiet_swallow
 
 # 判据预注册（裁决时不许事后改门槛）
 MIN_DAYS = 20             # 放行组与被拦组"当天都有样本"的配对交易日数
@@ -57,7 +66,7 @@ def enabled() -> bool:
         if v is not None:
             return bool(v)
     except Exception:
-        pass
+        _quiet_swallow('services.pick.push_gate_shadow', 'enabled')
     from app.config import PUSH_GATE_SHADOW_ENABLED
     return bool(PUSH_GATE_SHADOW_ENABLED)
 
@@ -76,6 +85,52 @@ def would_block(over_pct) -> Optional[int]:
     if v is None:
         return None
     return 1 if v > 0 else 0
+
+
+def over_bucket(over_pct) -> Optional[str]:
+    """超价分档（2026-12-14 P0-2a）：`le0` 区间内 / `b0_1` (0,1] / `b1_2` (1,2] / `gt2` >2；缺值 None。
+
+    只用于分层展示与新判据，**不改 `would_block` 那一列的判定**（它是历史审计口径，一字不动）。
+    """
+    v = _f(over_pct)
+    if v is None:
+        return None
+    if v <= 0:
+        return 'le0'
+    if v <= 1:
+        return 'b0_1'
+    if v <= 2:
+        return 'b1_2'
+    return 'gt2'
+
+
+def split_day_median(pairs: List[tuple]) -> Optional[tuple]:
+    """同日内按超价幅度中位数切成"低超价 / 高超价"两组，pairs = [(over_pct, net_ret_pct)]。
+
+    返回 `(低组净值列表, 高组净值列表)`；当天 <2 条、超价全相等、或切完有一边空 → None（这天不算配对日）。
+
+    为什么必须这么切（2026-12-14 实测）：二进制 `would_block` 在真库里 **20/20 全是 1**
+    （推送那一刻的现价恒高于买入上限，超价 1.0~2.16%），放行组永远为空 ⇒ 旧判据要求的
+    "放行组与被拦组当天都有样本"的配对日**结构上产不出来**，样本钟不是慢、是永远不会走。
+    同日 median split 只要当天 ≥2 条且超价不全相等就一定有两组，样本钟才走得动；
+    两组同一天比，行情日效应照样被控住。
+
+    切分口径（12-14 晚修正）：低组用 **`o <= med`**、高组用 `o > med`。
+    原来低组写的是 `o < med`，于是**恰好等于中位数的样本两边都不进、被静默丢掉**——
+    每天推送 ≤6 只，条数为奇数时必丢 1 条（如 [1.0,1.5,2.0] 的中位数 1.5 直接蒸发）。
+    改成 `<=` 后：全相等时低组吃全部、高组仍为空 → 照样返回 None，
+    "超价全相等不算配对日"这条边界一个字都没变，只是不再丢样本。
+    """
+    pts = [(float(o), float(n)) for o, n in pairs
+           if _f(o) is not None and _f(n) is not None]
+    if len(pts) < 2:
+        return None
+    med = statistics.median([p[0] for p in pts])
+    low = [n for o, n in pts if o <= med]
+    high = [n for o, n in pts if o > med]
+    if not low or not high:
+        return None
+    return low, high
 
 
 _DDL = '''CREATE TABLE IF NOT EXISTS push_gate_shadow (
@@ -318,13 +373,16 @@ def evaluate(min_days: int = MIN_DAYS, forward_from: Optional[str] = None) -> Di
     out: Dict = {'ready': False, 'pass': False, 'paired_days': 0, 'rows': 0,
                  'min_days': min_days, 'forward_from': forward_from,
                  'allowed': {}, 'blocked': {}, 'unknown_n': 0, 'paired': {},
+                 'buckets': {}, 'median_split': {}, 'checks_median': {},
+                 'pass_median': False, 'primary': 'median_split', 'pass_primary': False,
+                 'rule_primary': '', 'binary_dead': False,
                  'rule': f'≥{min_days}个配对交易日 且 放行组净均值−被拦组净均值≥{MIN_GAP_PP}pp '
                          f'且 按日聚类配对差值 t≥{MIN_T}；胜率只展示',
                  'clockRule': '只数"放行组与被拦组当天都有样本"的配对日；盘中达标推送每天≤6只，'
                               '样本钟慢是如实代价，不为快点裁决放宽推送只数'}
     try:
         rows = conn.execute(
-            'SELECT push_date, would_block, net_ret_pct FROM push_gate_shadow '
+            'SELECT push_date, would_block, net_ret_pct, over_pct FROM push_gate_shadow '
             'WHERE net_ret_pct IS NOT NULL').fetchall()
         if forward_from:
             rows = [r for r in rows if str(r[0]) >= forward_from]
@@ -346,7 +404,7 @@ def evaluate(min_days: int = MIN_DAYS, forward_from: Optional[str] = None) -> Di
         # 按日配对：只数两组当天都有样本的日子，逐日算 放行均值 − 被拦均值
         daily_a: Dict[str, List[float]] = {}
         daily_b: Dict[str, List[float]] = {}
-        for d, wb, net in rows:
+        for d, wb, net, _over in rows:
             if wb == 0:
                 daily_a.setdefault(str(d), []).append(float(net))
             elif wb == 1:
@@ -362,6 +420,45 @@ def evaluate(min_days: int = MIN_DAYS, forward_from: Optional[str] = None) -> Di
         t_ok = cs['t'] is not None and cs['t'] >= MIN_T
         out['pass'] = bool(out['ready'] and gap_ok and t_ok)
         out['checks'] = {'days_ok': out['ready'], 'gap_ok': gap_ok, 't_ok': t_ok}
+
+        # ── 2026-12-14 P0-2a：新主判据＝同日 median split（旧二进制结果原样保留作审计）──
+        # 旧判据不是"样本不够"，是**结构上产不出配对日**（真库 20/20 全 would_block=1）。
+        def _bgrp(key):
+            vals = [float(r[2]) for r in rows if over_bucket(r[3]) == key]
+            if not vals:
+                return {}
+            n = len(vals)
+            return {'n': n, 'net_mean_pct': round(sum(vals) / n, 3),
+                    'win_pct': round(sum(1 for v in vals if v > 0) / n * 100, 1),
+                    'days': len({str(r[0]) for r in rows if over_bucket(r[3]) == key})}
+
+        out['buckets'] = {k: _bgrp(k) for k in ('le0', 'b0_1', 'b1_2', 'gt2')}
+        by_day: Dict[str, List[tuple]] = {}
+        for d, _wb, net, over in rows:
+            by_day.setdefault(str(d), []).append((over, net))
+        low_d: Dict[str, List[float]] = {}
+        high_d: Dict[str, List[float]] = {}
+        for d, pairs in by_day.items():
+            sp = split_day_median(pairs)
+            if sp:
+                low_d[d], high_d[d] = sp
+        mdays = sorted(set(low_d) & set(high_d))
+        mdiffs = [_mean(low_d[d]) - _mean(high_d[d]) for d in mdays]
+        mcs = cluster_stats(mdiffs)
+        out['median_split'] = dict(mcs, paired_days=len(mdays), gap_mean_pp=mcs['mean'])
+        m_ready = len(mdays) >= min_days
+        m_gap_ok = mcs['mean'] is not None and mcs['mean'] >= MIN_GAP_PP
+        m_t_ok = mcs['t'] is not None and mcs['t'] >= MIN_T
+        out['checks_median'] = {'days_ok': m_ready, 'gap_ok': m_gap_ok, 't_ok': m_t_ok}
+        out['pass_median'] = bool(m_ready and m_gap_ok and m_t_ok)
+        out['primary'] = 'median_split'
+        out['pass_primary'] = out['pass_median']
+        out['rule_primary'] = (
+            f'≥{min_days}个配对交易日（当天≥2条推送且超价不全相等）且 '
+            f'低超价组净均值−高超价组净均值≥{MIN_GAP_PP}pp 且 按日聚类配对差值 t≥{MIN_T}；'
+            f'胜率只展示。**裁决必须传 forward_from＝改造后首个交易日**——'
+            f'改造前那 11 笔是样本内基线（判据就是看着它定的），不进裁决钟')
+        out['binary_dead'] = bool(out['rows'] > 0 and not out['allowed'] and out['blocked'])
     except Exception as e:
         out['error'] = f'{type(e).__name__}: {e}'
     finally:

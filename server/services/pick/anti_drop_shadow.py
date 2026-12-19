@@ -45,6 +45,7 @@
 import os
 import sqlite3
 from typing import Dict, List, Optional, Tuple
+from services.support.quiet import swallow as _quiet_swallow
 
 _WIN_DEFAULT = 20
 _INDEX_DEFAULT = 'sh000001'
@@ -66,7 +67,7 @@ def enabled() -> bool:
         if v is not None:
             return bool(v)
     except Exception:
-        pass
+        _quiet_swallow('services.pick.anti_drop_shadow', '<module>')
     return bool(_cfg('ANTI_DROP_SHADOW_ENABLED', True))
 
 
@@ -100,7 +101,7 @@ def index_window(days: Optional[int] = None) -> Tuple[List[str], List[float]]:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('services.pick.anti_drop_shadow', '<module>')
     rows = list(reversed(rows))                     # 时间正序，回撤要按路径算
     dates = [str(r[0]) for r in rows]
     closes = [float(r[1]) for r in rows if r[1] is not None]

@@ -55,6 +55,7 @@ from datetime import date, datetime, time as hhmmss
 
 from app.config import (EASTMONEY_DAY_STOP_ENABLED, EASTMONEY_DAY_STOP_PROBE_SEC,
                         EASTMONEY_FAMILY_GATE_ENABLED, EASTMONEY_IP_GATE_FAMILIES)
+from services.support.quiet import swallow as _quiet_swallow
 
 # —— flaky（业务级抖动）——
 _FAIL_THRESHOLD = 3          # 连续失败 3 次即熔断
@@ -187,7 +188,7 @@ def _load_state() -> None:
                 if until > now:
                     print(f'[东财熔断] 从磁盘恢复冷却：全域剩余 {int(until - now)}s')
     except FileNotFoundError:
-        pass
+        _quiet_swallow('services.data.eastmoney_guard', '<module>')
     except Exception as e:
         print(f'[东财熔断] 状态恢复失败(忽略): {e}')
 

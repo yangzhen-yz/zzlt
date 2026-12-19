@@ -36,6 +36,7 @@ from typing import Dict, List, Optional, Tuple
 from app.config import (REC_SIM_BOARD_PRICE_V2, REC_SIM_DEFER_LIMIT_DOWN, REC_SIM_BOARD_EPS,
                         REC_SIM_SIZING_V2, REC_SIM_RISK_PER_TRADE, REC_SIM_STOP_PCT,
                         REC_SIM_MAX_POSITION_PCT, REC_SIM_MAX_EXPOSURE_PCT)
+from services.support.quiet import swallow as _quiet_swallow
 
 FEE_RATE = 0.0005       # 佣金（单边，万五）
 FEE_MIN = 5.0           # 单笔最低佣金
@@ -71,7 +72,7 @@ def _setting(key: str, default):
         if key in [s['key'] for s in app_settings.SPEC]:
             return app_settings.value(key)
     except Exception:
-        pass
+        _quiet_swallow('services.pick.rec_sim', '<module>')
     return default
 
 

@@ -18,6 +18,9 @@
   [8] SPEC 注册：key/cfg/kind/live 对得上；
   [9] 源码守卫：线上 _pass_filter 不含 overPct 否决、push.py 不含 would_block、记录在推送成功之后、调度走交易日门控；
   [10] 真库泄漏反证：生产库里不许出现自测假票（9999xx/9998xx/9997xx）。
+  [11] P0-2a（2026-12-14）：主判据＝同日 median split——分档边界、切不出两组不算配对日、
+      20 配对日+差值+t 才放行、零方差 20 日仍不放行（反证）、旧二进制结果原样保留且标 binary_dead；
+  [12] P0-2b（2026-12-14）：推送文案补"现价 vs 买入上限"——超价/区间内/缺值不写/开关关掉逐字节等于改造前。
 全程临时库（use_db_path）+ 临时日K库，真库只读打开做泄漏检查，一个字节都没写。
 """
 import os
@@ -302,6 +305,101 @@ try:
         ck(True, '生产库还没建这张表（首次产数前）——自测全程在临时库，符合预期')
 finally:
     prod.close()
+
+# ========== [11] P0-2a：同日 median split 新主判据（2026-12-14） ==========
+print('[11] P0-2a：主判据＝同日 median split；旧二进制结果原样保留')
+ck(pgs.over_bucket(-0.5) == 'le0' and pgs.over_bucket(0) == 'le0'
+   and pgs.over_bucket(0.5) == 'b0_1' and pgs.over_bucket(1.0) == 'b0_1'
+   and pgs.over_bucket(1.5) == 'b1_2' and pgs.over_bucket(2.0) == 'b1_2'
+   and pgs.over_bucket(2.1) == 'gt2' and pgs.over_bucket(None) is None,
+   '超价分档边界：≤0 / (0,1] / (1,2] / >2，缺值 None')
+ck(pgs.split_day_median([(1.0, 1.0)]) is None, '当天只 1 条 → 不算配对日')
+ck(pgs.split_day_median([(1.0, 1.0), (1.0, 2.0)]) is None,
+   '超价全相等 → 切不出两组，不算配对日（反证：不许拿"没差别"硬凑配对）')
+_sp = pgs.split_day_median([(1.0, 2.0), (2.5, -1.0)])
+ck(_sp is not None and _sp[0] == [2.0] and _sp[1] == [-1.0], '两条不同超价 → 低/高各一组')
+ck(pgs.split_day_median([(None, 1.0), (2.5, 1.0)]) is None, '缺超价的行不进切分')
+# 12-14 晚修正：低组由 `o < med` 改成 `o <= med`——原来恰好等于中位数的样本两边都不进、
+# 被静默丢掉（每天推送 ≤6 只，奇数条时必丢 1 条）。这条用例专门守"一个样本都不许蒸发"。
+_sp3 = pgs.split_day_median([(1.0, 2.0), (1.5, 5.0), (2.0, -1.0)])
+ck(_sp3 is not None and sorted(_sp3[0] + _sp3[1]) == [-1.0, 2.0, 5.0],
+   f'奇数条：3 个样本必须全在两组里（中位数那条不许丢），实得 {_sp3}')
+ck(_sp3 is not None and _sp3[0] == [2.0, 5.0] and _sp3[1] == [-1.0],
+   f'低组含中位数本身（<=）、高组只剩 > 中位数的，实得 {_sp3}')
+ck(pgs.split_day_median([(1.5, 2.0), (1.5, 5.0), (1.5, -1.0)]) is None,
+   '改成 <= 之后"超价全相等仍不算配对日"这条边界不变（反证）')
+
+
+def _insert_over(date, symbol, over, net):
+    """显式指定超价幅度的行（median split 测试用；would_block 一律 1，模拟真库"全被拦"）。"""
+    c = sqlite3.connect(_TMP)
+    c.execute('''INSERT INTO push_gate_shadow
+        (push_date,symbol,name,push_time,price,buy_high,over_pct,would_block,score,
+         next_date,next_open_ret_pct,net_ret_pct,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+        (date, symbol, '合成', '10:00:00', 10.0, 9.0, over, 1, 70.0,
+         date, net, net, '2026-12-14 00:00:00', '2026-12-14 00:00:00'))
+    c.commit()
+    c.close()
+
+
+for _i in range(20):
+    _d = f'2027-03-{_i + 1:02d}'
+    _insert_over(_d, f'9996{_i * 2 + 1:02d}', 1.0, 2.0 + (_i % 3) * 0.1)   # 低超价组：净 +2.0~+2.2
+    _insert_over(_d, f'9996{_i * 2 + 2:02d}', 2.5, -1.0)                   # 高超价组：净 −1.0
+_evm = pgs.evaluate(forward_from='2027-03-01')
+ck(_evm['primary'] == 'median_split' and _evm['pass_primary'] == _evm['pass_median'],
+   f'主判据已切到 median_split，实得 primary={_evm["primary"]}')
+ck(_evm['median_split']['paired_days'] == 20 and _evm['checks_median']['days_ok'] is True,
+   f'新钟 20 个配对日 → days_ok，实得 {_evm["median_split"]["paired_days"]}')
+ck(near(_evm['median_split']['gap_mean_pp'], 3.095, 1e-3),
+   f'低−高 逐日 3.0/3.1/3.2 → 均值 3.095pp，实得 {_evm["median_split"]["gap_mean_pp"]}')
+ck(_evm['pass_median'] is True and _evm['checks_median']['t_ok'] is True,
+   f'三条全过 → pass_median=True，实得 {_evm["checks_median"]}')
+ck(_evm['pass'] is False and _evm['binary_dead'] is True,
+   f'旧二进制判据原样保留并标出失效（全 would_block=1 → 0 配对日），'
+   f'实得 pass={_evm["pass"]} binary_dead={_evm["binary_dead"]}')
+ck(_evm['buckets']['b0_1']['n'] == 20 and _evm['buckets']['gt2']['n'] == 20,
+   f'分档只作展示、计数对得上，实得 {_evm["buckets"]}')
+for _i in range(20):
+    _d = f'2027-04-{_i + 1:02d}'
+    _insert_over(_d, f'9995{_i * 2 + 1:02d}', 1.0, 1.0)
+    _insert_over(_d, f'9995{_i * 2 + 2:02d}', 2.5, 0.0)
+_evm2 = pgs.evaluate(forward_from='2027-04-01')
+ck(_evm2['median_split']['paired_days'] == 20 and _evm2['checks_median']['gap_ok'] is True
+   and _evm2['checks_median']['t_ok'] is False and _evm2['pass_median'] is False,
+   f'零方差 20 日：天数/差值都够但 t 算不出 → 新判据也不放行（反证），实得 {_evm2["checks_median"]}')
+_evm3 = pgs.evaluate(forward_from='2027-05-01')
+ck(_evm3['median_split']['paired_days'] == 0 and _evm3['pass_median'] is False
+   and _evm3['rows'] == 0, f'forward_from 之后无数据 → 新钟也空，实得 {_evm3["median_split"]}')
+
+# ========== [12] P0-2b：推送文案补"现价 vs 买入上限"（只展示、不拦） ==========
+print('[12] P0-2b：推送文案补超价行；只展示，不拦任何一只')
+from services.support import push as _push_mod            # noqa: E402
+_base = {'name': '合成', 'code': 'sh600000', 'price': 15.41, 'changePercent': 2.3,
+         'score': 72, 'volumeRatio': 1.2}
+
+
+def _mk(_bt):
+    _s = dict(_base)
+    _s['buySellPoints'] = dict(_bt, sell=17.0)
+    return _s
+
+
+_over = _mk({'buyTiming': {'buyHigh': 15.10, 'overPct': 2.06}})
+_in = _mk({'buyTiming': {'buyHigh': 15.60, 'overPct': -1.2}})
+_miss = _mk({'buyTiming': {'buyHigh': 15.10}})
+ck('高于买入上限' in _push_mod._fmt_markdown([_over], 't')
+   and '不追现价' in _push_mod._fmt_markdown([_over], 't'),
+   '超价 → 文案写明"高于买入上限…不追现价"')
+ck('在买入区间内' in _push_mod._fmt_markdown([_in], 't'), '区间内 → 写"在买入区间内"')
+ck('买入上限' not in _push_mod._fmt_markdown([_miss], 't'),
+   '缺 overPct → 不写这行（不编数）')
+_push_mod.WECOM_PUSH_OVERPRICE_NOTE = False
+ck('买入上限' not in _push_mod._fmt_markdown([_over], 't'),
+   '开关关掉 → 文案逐字节等于改造前')
+_push_mod.WECOM_PUSH_OVERPRICE_NOTE = True
+ck(getattr(cfg, 'WECOM_PUSH_OVERPRICE_NOTE', None) is True, 'cfg 默认开（只补文案，不拦）')
 
 print(f'\n结果：{len(PASS)} 通过 / {len(FAIL)} 失败')
 if FAIL:

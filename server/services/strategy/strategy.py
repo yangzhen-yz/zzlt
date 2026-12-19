@@ -7,6 +7,7 @@ from db.database import (get_db_conn, load_strategy_factor_weights, save_strateg
 # 2026-10-14：IC 权重学习开关（bug 修复后默认先影子，见 config 注释）
 from app.config import FACTOR_WEIGHT_LEARNING_ENABLED
 from services.data.stock import fetch_stock_data, fetch_with_retry, parse_tencent_batch_data, get_kline_data
+from services.support.quiet import swallow as _quiet_swallow
 
 
 def _score_main_inflow(main_inflow_ratio: Optional[float]) -> float:
@@ -216,7 +217,7 @@ def calc_stock_score_v2(data: Dict, weights: Dict = None, market_change: float =
                 trend_score = round(trend_score * RECOMMEND_TREND_STALE_FACTOR, 1)
                 trend_stale = True
         except (TypeError, ValueError):
-            pass
+            _quiet_swallow('services.strategy.strategy', '<module>')
 
     outer_ratio = data.get('outerRatio', 50)
     volume_ratio = data.get('volumeRatio', 0)
@@ -788,7 +789,7 @@ def _rec_verify_use_kline() -> bool:
         if 'rec_verify_use_kline' in [s['key'] for s in app_settings.SPEC]:
             return bool(app_settings.value('rec_verify_use_kline'))
     except Exception:
-        pass
+        _quiet_swallow('services.strategy.strategy', '<module>')
     import app.config as _cfg
     return bool(getattr(_cfg, 'REC_VERIFY_USE_KLINE', True))
 
@@ -911,7 +912,7 @@ async def backtest_yesterday_predictions() -> Dict:
                         if idx_change is not None:
                             ud_market_change = idx_change
                     except Exception:
-                        pass
+                        _quiet_swallow('services.strategy.strategy', '<module>')
                     weights_bk = load_strategy_factor_weights()
                     misjudge_analysis = await _analyze_misjudgments(bull_misjudge, bear_misjudge, ud_market_change, weights_bk)
                     import json
@@ -971,7 +972,7 @@ async def backtest_yesterday_predictions() -> Dict:
             if idx_data:
                 market_change = idx_data.get('parsed', {}).get('changePercent', 0)
         except Exception:
-            pass
+            _quiet_swallow('services.strategy.strategy', '<module>')
 
         # 性能优化（2026-07-02）：收集所有未验证的 symbols，一次性批量拉取行情（消除 N+1）
         # 修①（2026-11-03）：默认口径改成"K 线次日"，此时**不再拉这批实时行情**（省一次全量请求）；
@@ -1014,7 +1015,7 @@ async def backtest_yesterday_predictions() -> Dict:
                         if _parsed:
                             actual_change_map[_parsed[0]['symbol'].lower()] = _parsed[0].get('changePercent', 0)
                     except Exception:
-                        pass
+                        _quiet_swallow('services.strategy.strategy', '<module>')
                 print(f'  [回测] 降级拉取完成，actual_change_map 填充 {len(actual_change_map)} 条')
 
         # 逐个验证（用 actual_change_map 替代 N+1 await）

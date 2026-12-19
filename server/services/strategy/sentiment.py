@@ -235,7 +235,9 @@ def _alt_collect(now: datetime) -> Optional[Dict]:
     except Exception as e:
         print(f'[情绪] 新浪备源取数失败: {e}')
         return None
-    if not lc or lc.get('limitUp') is None:
+    if not lc or lc.get('limitUp') is None or lc.get('complete', True) is False:
+        # 2026-12-19：新浪排行分页被截断时 limit_counts 会标 complete=False，
+        # 此时涨停/跌停数可能少计，宁可返回 None 走旧快照兜底，也不拿残数算情绪。
         return None
     zt_n = int(lc.get('limitUp') or 0)
     dt_n = int(lc.get('limitDown') or 0)
@@ -742,7 +744,9 @@ async def get_sentiment(force: bool = False) -> Dict:
     except Exception:
         phase = ''
     if phase not in _COLLECT_PHASES:
-        fb = _final_fallback(now)
+        # 2026-12-19：_final_fallback 会读收评表并解析大 JSON（停顿栈实测
+        # load_daily_market_reviews 卡事件循环 1.7s），丢线程里跑。
+        fb = await asyncio.to_thread(_final_fallback, now)
         return fb or _empty_snapshot(f'非交易时段({phase or "未知"})')
 
     cached = _CACHE.get('data')
@@ -767,7 +771,7 @@ async def get_sentiment(force: bool = False) -> Dict:
         return data
     except Exception as e:
         print(f'[情绪] 盘中情绪刷新失败，降级: {e}')
-        fb = cached or _fallback_snapshot(datetime.now())
+        fb = cached or await asyncio.to_thread(_fallback_snapshot, datetime.now())
         if fb:
             fb = dict(fb)
             if cached and not cached.get('stale'):

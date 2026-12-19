@@ -38,6 +38,7 @@ import os
 import sqlite3
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
+from services.support.quiet import swallow as _quiet_swallow
 
 _DEFAULT_INDEX = 'sh000300'
 _ON, _OFF, _NEUTRAL = 'risk_on', 'risk_off', 'neutral'
@@ -77,7 +78,7 @@ def enabled() -> bool:
         if v is not None:
             return bool(v)
     except Exception:
-        pass
+        _quiet_swallow('services.pick.market_regime_shadow', '<module>')
     return bool(_cfg('MARKET_REGIME_SHADOW_ENABLED', True))
 
 
@@ -147,7 +148,7 @@ def compute_signal(symbol: Optional[str] = None) -> Optional[Dict]:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('services.pick.market_regime_shadow', '<module>')
 
 
 def _backfill_next(conn, symbol: str) -> int:
@@ -214,14 +215,14 @@ def run_daily(sig_date: Optional[str] = None) -> Dict:
             try:
                 conn.rollback()
             except Exception:
-                pass
+                _quiet_swallow('services.pick.market_regime_shadow', '<module>')
         return {'ok': False, 'error': str(e)}
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('services.pick.market_regime_shadow', '<module>')
 
 
 def stats() -> Dict:
@@ -244,4 +245,4 @@ def stats() -> Dict:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('services.pick.market_regime_shadow', '<module>')

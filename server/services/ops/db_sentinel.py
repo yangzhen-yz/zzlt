@@ -32,6 +32,7 @@ import sqlite3
 import time
 from datetime import datetime
 from typing import Any, Dict, Optional
+from services.support.quiet import swallow as _quiet_swallow
 
 # 本文件在 server/services/ops/ 下，要到 server 根得往上走三层（ops→services→server）。
 # 首版只走两层，结果日志路径算成 server/services/server_supervised.log，
@@ -88,7 +89,7 @@ def _cfg(key: str, default):
             if v is not None:
                 return v
     except Exception:
-        pass
+        _quiet_swallow('services.ops.db_sentinel', '<module>')
     import app.config as cfg
     return getattr(cfg, key.upper(), default)
 
@@ -119,7 +120,7 @@ def probe_write_lock(threshold_sec: float) -> Dict[str, Any]:
             try:
                 conn.close()
             except Exception:
-                pass
+                _quiet_swallow('services.ops.db_sentinel', '<module>')
 
 
 def _tail_lines(path: str, max_lines: int = 400, max_bytes: int = 262144) -> list:

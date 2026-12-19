@@ -1,6 +1,7 @@
 """DAL domain: user."""
 
 from ..dal_state import *
+from services.support.quiet import swallow as _quiet_swallow
 
 def list_user_ids() -> List[int]:
     """全部注册用户 id（调度器按用户循环写各自的池/自选时用）"""
@@ -60,7 +61,7 @@ def save_user_scan_pool(symbols: List[str], user_id: int = 1) -> bool:
         try:
             conn.close()
         except Exception:
-            pass
+            _quiet_swallow('db.dal.user', '<module>')
 
 
 def load_user_positions(user_id: int = 1) -> List[Dict]:

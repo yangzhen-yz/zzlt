@@ -531,7 +531,10 @@ async def _compute(theme: str, live: bool) -> Dict:
         return {'theme': theme, 'name': theme, 'error': '主题链已更新，等待下一轮刷新',
                 'memberCount': 0, 'series': [], 'banner': None}
     member_rows = await asyncio.to_thread(_build_member_rows, theme)
-    series = _aggregate(theme, member_rows)
+    # 2026-12-19：_aggregate / _enrich 是纯 CPU 聚合（683 天 × 成分股 + 分位），
+    # 留在事件循环里会冻住 1.1~1.5s（停顿栈实测 _aggregate / _enrich / _pct），
+    # 与 _build_member_rows 一样丢进线程池。
+    series = await asyncio.to_thread(_aggregate, theme, member_rows)
     if len(series) < 25:
         return {'theme': theme, 'name': cfg['name'], 'error': '成分日线不足，暂无法计算',
                 'memberCount': len(cfg['members']), 'series': [], 'banner': None,
@@ -539,13 +542,13 @@ async def _compute(theme: str, live: bool) -> Dict:
                 'plateChangePct': cfg.get('changePct'),
                 'plateLimitUp': cfg.get('limitUpNum'),
                 'rank': cfg.get('rank')}
-    _enrich(series)
+    series = await asyncio.to_thread(_enrich, series)
     live_row = None
     if live and _is_live_phase():
         quotes = await _fetch_quotes(theme)
         cand = _quote_aggregate(quotes, series)
         if cand and cand['date'] != series[-1]['date']:
-            series = _enrich(series + [cand])
+            series = await asyncio.to_thread(_enrich, series + [cand])
             live_row = series[-1]
         elif cand and cand['date'] == series[-1]['date']:
             # 今日已有落库行（收盘后 sync 过），以落库为准，不再叠盘中点

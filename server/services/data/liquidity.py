@@ -298,7 +298,7 @@ def stats() -> Dict:
     m = stats_map()
     try:
         from services.data import universe
-        scope = set(universe.eligible_symbols())
+        scope = set(universe.sync_symbols())
     except Exception as e:
         scope = set(m)
         print(f'[流动性] 读不到选股范围，按整库统计: {e}')

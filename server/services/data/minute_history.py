@@ -26,6 +26,7 @@ from typing import List, Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from services.data.kline_history import _to_baostock_code
+from services.support.quiet import swallow as _quiet_swallow
 
 SERVER_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DB_PATH = os.path.join(SERVER_DIR, 'data', 'history_minute.db')
@@ -68,7 +69,7 @@ def logout() -> None:
             try:
                 bs.logout()
             except Exception:
-                pass
+                _quiet_swallow('services.data.minute_history', '<module>')
             _logged_in = False
 
 

@@ -23,6 +23,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from services.support.quiet import swallow as _quiet_swallow
 
 _SERVER_DIR = Path(__file__).resolve().parent.parent
 _HEARTBEAT = _SERVER_DIR / 'data' / 'heavy_runner.heartbeat'
@@ -50,7 +51,7 @@ def _parent_watch(boot: str) -> None:
             if time.time() - float(raw[1]) > _WATCH_STALE:
                 os._exit(3)
         except FileNotFoundError:
-            pass        # 极端情况：主进程刚起、首笔心跳还没落，等下一轮
+            _quiet_swallow('core.heavy_worker', '<module>')        # 极端情况：主进程刚起、首笔心跳还没落，等下一轮
         except Exception:
             os._exit(3)
         time.sleep(_WATCH_INTERVAL)
@@ -99,7 +100,7 @@ def main() -> int:
         try:
             out.unlink(missing_ok=True)
         except OSError:
-            pass
+            _quiet_swallow('core.heavy_worker', '<module>')
         return 1
 
 

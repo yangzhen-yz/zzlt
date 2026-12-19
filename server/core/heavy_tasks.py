@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import time
 from typing import Any, Dict, Iterable
+from services.support.quiet import swallow as _quiet_swallow
 
 # 必须留在 HTTP 主进程的定时任务：
 # · api_usage_flush：接口用量是主进程 `api_usage` 的内存计数器 + 全局
@@ -87,7 +88,7 @@ def _snapshot_state() -> Dict[str, bytes]:
             if isinstance(obj, dict):
                 state[spec] = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
         except Exception:
-            pass
+            _quiet_swallow('core.heavy_tasks', '<module>')
     return state
 
 

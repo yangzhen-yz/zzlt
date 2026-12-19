@@ -60,6 +60,7 @@
 """
 from datetime import date
 from typing import Dict, Iterable, List, Optional, Sequence
+from services.support.quiet import swallow as _quiet_swallow
 
 __all__ = [
     'RULE', 'enabled', 'batch_days', 'kline_days', 'trading_days',
@@ -92,7 +93,7 @@ def enabled() -> bool:
             if v is not None:
                 return bool(v)
     except Exception:
-        pass
+        _quiet_swallow('services.support.sample_days', '<module>')
     import app.config as _cfg
     return bool(getattr(_cfg, 'SHADOW_SAMPLE_SKIP_EMPTY_DAYS', True))
 
