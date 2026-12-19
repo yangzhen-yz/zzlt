@@ -424,18 +424,19 @@ async def _build_daily_recs_payload() -> Dict:
                 if pct is not None:
                     s['currentChangePercent'] = pct
                 continue
+            # 2026-12-19：历史推荐里涨停票的买价是「竞价关注」这类文字，
+            # 直接 float() 会抛 ValueError 再被静默异常记录器刷屏（实测折叠 150+ 条）。
+            # 先按数值格式判定，文字买价直接当 0（本来就是预期分支，不是异常）。
             buy_price = 0
             bsp = s.get('buySellPoints')
-            if bsp and bsp.get('buy'):
-                try:
-                    buy_price = float(bsp['buy'])
-                except (ValueError, TypeError):
-                    _quiet_swallow('app.api.routes_state', '<module>')
+            if isinstance(bsp, dict) and bsp.get('buy') not in (None, ''):
+                raw_buy = str(bsp.get('buy')).strip().replace(',', '')
+                if re.fullmatch(r'[+-]?\d+(?:\.\d+)?', raw_buy):
+                    buy_price = float(raw_buy)
             if buy_price <= 0:
-                try:
-                    buy_price = float(s.get('price', 0))
-                except (ValueError, TypeError):
-                    _quiet_swallow('app.api.routes_state', '<module>')
+                raw_px = str(s.get('price') or '').strip().replace(',', '')
+                if re.fullmatch(r'[+-]?\d+(?:\.\d+)?', raw_px):
+                    buy_price = float(raw_px)
             if buy_price > 0:
                 s['profitRatio'] = round((cur - buy_price) / buy_price * 100, 2)
 
