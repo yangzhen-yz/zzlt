@@ -39,9 +39,36 @@ def _today() -> str:
 
 
 # ---------- 基础读写 ----------
+_ORDER_COLS_ENSURED = False
+
+
+def _ensure_order_cols(conn) -> None:
+    """sim_orders 补 cost_price / realized_pnl 两列（2026-12-22 审计日志盈亏金额）。
+
+    生产库已在 schema.init_db 里迁移；这里兜底老库/内存副本，进程内只查一次 PRAGMA。
+    """
+    global _ORDER_COLS_ENSURED
+    if _ORDER_COLS_ENSURED:
+        return
+    try:
+        cols = {r[1] for r in conn.execute('PRAGMA table_info(sim_orders)').fetchall()}
+        if cols:
+            changed = False
+            for name in ('cost_price', 'realized_pnl'):
+                if name not in cols:
+                    conn.execute(f'ALTER TABLE sim_orders ADD COLUMN {name} REAL')
+                    changed = True
+            if changed:
+                conn.commit()
+        _ORDER_COLS_ENSURED = True
+    except Exception as e:
+        print(f'[模拟盘] sim_orders 盈亏列检查失败（忽略）: {type(e).__name__}: {e}')
+
+
 def _ensure_sim_account(user_id: int) -> None:
     """确保每个用户有模拟账户行；并做每日基准重置（日亏封顶用）"""
     conn = get_db_conn(wait_for_lock=True)
+    _ensure_order_cols(conn)
     cur = conn.cursor()
     cur.execute('SELECT cash, day_start_value, day_start_date FROM sim_accounts WHERE user_id=?', (user_id,))
     row = cur.fetchone()
@@ -74,6 +101,47 @@ def _load_positions(user_id: int) -> List[Dict]:
         (user_id,)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def backfill_order_pnl(conn, user_id: int) -> int:
+    """给历史已成交卖单回填 cost_price / realized_pnl（加权平均成本，按成交时间重建）。
+
+    2026-12-22 审计日志新增「盈亏金额」列：新卖单在 `_fill_sell` 直接落库；历史单与
+    改版前旧进程成交的单子 realized_pnl 为 NULL，由这里按成交顺序重算（模拟盘不计费）。
+    只更新 realized_pnl IS NULL 的卖单，可重复调用。返回更新条数。
+    """
+    rows = conn.execute(
+        "SELECT id, symbol, side, filled_price, filled_qty, proposed_qty, realized_pnl "
+        "FROM sim_orders WHERE user_id=? AND status='filled' "
+        "ORDER BY COALESCE(filled_at, created_at), id", (user_id,)).fetchall()
+    pos: Dict[str, List[float]] = {}
+    updates = []
+    for oid, sym, side, fprice, fqty, pqty, existing_pnl in rows:
+        try:
+            qty = int(fqty or pqty or 0)
+            px = float(fprice or 0)
+        except (TypeError, ValueError):
+            continue
+        if qty <= 0 or px <= 0:
+            continue
+        st = pos.setdefault(sym, [0, 0.0])
+        if side == 'buy':
+            ns = st[0] + qty
+            st[1] = (st[0] * st[1] + qty * px) / ns if ns > 0 else 0.0
+            st[0] = ns
+        elif side == 'sell':
+            cost = st[1] if st[0] > 0 else None
+            if cost is not None and cost > 0 and existing_pnl is None:
+                updates.append((round(cost, 4), round((px - cost) * qty, 2), oid))
+            st[0] -= qty
+            if st[0] <= 0:
+                st[0], st[1] = 0, 0.0
+    for cost, pnl, oid in updates:
+        conn.execute('UPDATE sim_orders SET cost_price=?, realized_pnl=? '
+                     'WHERE id=? AND realized_pnl IS NULL', (cost, pnl, oid))
+    if updates:
+        conn.commit()
+    return len(updates)
 
 
 def _load_orders(user_id: int, status: Optional[Union[str, tuple, list]] = None, limit: int = 200) -> List[Dict]:
@@ -392,6 +460,12 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
             err = _check_buy(user_id, sym, price, qty, total, cash_v, positions, day_start, day_pnl)
         else:
             err = _check_sell(user_id, sym, qty, price, positions, _today())
+            # T+1 是硬前置条件，不是"用户下单被拒"：不落 rejected 审计行，按跳过处理。
+            # 诊断分支已提前过滤，这里再兜一层，保证任何路径都不会再刷出「已拒绝·T+1」。
+            if err and err.startswith('T+1'):
+                skipped += 1
+                _note(f'模拟盘：{name}（{sym}）今日买入，T+1 不可当日卖出，已跳过')
+                return False
         conn = get_db_conn(wait_for_lock=True)
         if err:
             conn.execute('''INSERT INTO sim_orders
@@ -438,6 +512,14 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
             d = await asyncio.to_thread(diagnose_position, p, q, market_change, losers)
             action = d.get('action')
             sell_price = round(d.get('price') or 0, 2)
+            # 2026-12-22 修复：当日买入的持仓（T+1 锁定）绝不生成卖出建议。
+            # 此前诊断照常算出 reduce/stop_loss/take_profit，_add 里才被 _check_sell 拦成
+            # rejected 并落进审计日志，页面上出现「已拒绝 · T+1：当日买入不可当日卖出」
+            # 这种本就不该存在的操作记录（12-22 13:07 浙江荣泰实拍）。
+            if action in ('stop_loss', 'take_profit', 'reduce') and not d.get('sellable', True):
+                _note(f"持仓诊断：{p['name']}（{p['symbol']}）今日（{p.get('buy_date') or '当日'}）"
+                      f"买入，T+1 明日才可卖，本次不生成卖出建议")
+                continue
             # 换票模式下诊断卖出按【清仓】下量：减半卖出票还在，若同时买入新票就会
             # 突破"最多 3 只"用户规则。清仓才是真腾位，兑现"卖一只换一只"。
             # 关掉 replace 时逐字节回到原来的减半口径。
@@ -626,6 +708,17 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
             'sell_pending_expire_on': bool(flags['expire'])}
 
 
+# ---------- 卖出成交推送（2026-12-22）----------
+async def _notify_sell_filled(user_id: int, order: Dict, price: float,
+                              cost_price: Optional[float] = None) -> None:
+    """模拟卖单成交后推企微（标题「模拟账户卖出」）。推送失败不影响成交结果。"""
+    try:
+        from services.portfolio.sim_sell_push import push_sell_filled
+        await asyncio.to_thread(push_sell_filled, user_id, order, price, cost_price)
+    except Exception as e:
+        print(f'[模拟盘] 卖出通知调用失败（不影响成交）: {type(e).__name__}: {e}')
+
+
 # ---------- 手动卖出 ----------
 async def manual_sell(user_id: int, symbol: str, qty: Optional[int] = None) -> Dict:
     """模拟盘手动卖出：按实时价立即成交（不产生真实委托）。
@@ -664,14 +757,17 @@ async def manual_sell(user_id: int, symbol: str, qty: Optional[int] = None) -> D
     order_id = cur.lastrowid
     conn.commit(); conn.close()
     try:
-        _fill_sell(user_id, {'id': order_id, 'symbol': pos['symbol'],
-                             'name': pos['name'], 'proposed_qty': qty}, price)
+        sell_order = {'id': order_id, 'symbol': pos['symbol'],
+                      'name': pos['name'], 'proposed_qty': qty,
+                      'source': 'manual', 'reason': '手动卖出（按现价）'}
+        _fill_sell(user_id, sell_order, price)
     except Exception:
         # 成交写入失败：删掉刚落的 pending 单，避免审计里留下一条"虚假待执行"
         conn = get_db_conn(wait_for_lock=True)
         conn.execute('DELETE FROM sim_orders WHERE id=? AND user_id=?', (order_id, user_id))
         conn.commit(); conn.close()
         raise
+    await _notify_sell_filled(user_id, sell_order, price, pos.get('cost_price'))
     return {'success': True, 'symbol': pos['symbol'], 'name': pos['name'],
             'price': round(price, 2), 'qty': qty, 'amount': round(price * qty, 2)}
 
@@ -756,6 +852,8 @@ async def execute_sim(user_id: int) -> Dict:
             if err:
                 _reject(o['id'], user_id, err)
                 rejected.append({'symbol': sym, 'reason': err}); continue
+            _pos_before = next((p for p in positions if p['symbol'].lower() == sym), None)
+            _cost_before = _pos_before.get('cost_price') if _pos_before else None
             _fill_sell(user_id, o, live)
             cash_v += live * o['proposed_qty']
             # 卖单成交后更新内存快照：减仓减股数，清仓则移除，让同批买单看到腾出的名额。
@@ -767,6 +865,8 @@ async def execute_sim(user_id: int) -> Dict:
                         positions = [p for p in positions if p['symbol'].lower() != sym]
             filled.append({'symbol': sym, 'name': o['name'], 'side': 'sell',
                            'price': live, 'qty': o['proposed_qty']})
+            # 2026-12-22：卖出成交即推企微（标题「模拟账户卖出」，与选股/持仓快反区分）
+            await _notify_sell_filled(user_id, o, live, _cost_before)
 
     return {'success': True, 'filled': filled, 'rejected': rejected,
             'filled_count': len(filled), 'rejected_count': len(rejected)}
@@ -807,9 +907,14 @@ def _fill_sell(user_id: int, o: Dict, price: float):
     conn = get_db_conn(wait_for_lock=True)
     cur = conn.cursor()
     qty = o['proposed_qty']
-    row = cur.execute('SELECT shares, buy_date FROM sim_positions WHERE user_id=? AND symbol=?',
+    row = cur.execute('SELECT shares, cost_price, buy_date FROM sim_positions WHERE user_id=? AND symbol=?',
                       (user_id, o['symbol'])).fetchone()
+    cost = None
     if row:
+        try:
+            cost = float(row['cost_price']) if row['cost_price'] is not None else None
+        except (TypeError, ValueError):
+            cost = None
         new_s = row['shares'] - qty
         if new_s <= 0:
             cur.execute('DELETE FROM sim_positions WHERE user_id=? AND symbol=?', (user_id, o['symbol']))
@@ -818,8 +923,11 @@ def _fill_sell(user_id: int, o: Dict, price: float):
                         (new_s, user_id, o['symbol']))
     cur.execute('UPDATE sim_accounts SET cash=cash+?, updated_at=datetime(\'now\',\'+8 hours\') WHERE user_id=?',
                 (price * qty, user_id))
-    cur.execute('UPDATE sim_orders SET status=?, filled_price=?, filled_qty=?, filled_at=datetime(\'now\',\'+8 hours\') WHERE id=?',
-                ('filled', price, qty, o['id']))
+    # 2026-12-22：落成本价与已实现盈亏（模拟盘不计费），供审计日志「盈亏金额」列与卖出推送核对
+    realized = round((price - cost) * qty, 2) if (cost is not None and cost > 0) else None
+    cur.execute('UPDATE sim_orders SET status=?, filled_price=?, filled_qty=?, cost_price=?, realized_pnl=?, '
+                'filled_at=datetime(\'now\',\'+8 hours\') WHERE id=?',
+                ('filled', price, qty, cost, realized, o['id']))
     conn.commit(); conn.close()
 
 
@@ -848,6 +956,19 @@ def _position_advice(pos: Dict, quote: Optional[Dict], market_change: float,
 
 async def get_sim_state(user_id: int) -> Dict:
     _ensure_sim_account(user_id)
+    # 历史成交卖单若还没盈亏（改版前成交 / 旧进程成交），按成交顺序补算一次
+    try:
+        _c = get_db_conn()
+        _need = _c.execute(
+            "SELECT 1 FROM sim_orders WHERE user_id=? AND side='sell' AND status='filled' "
+            "AND realized_pnl IS NULL LIMIT 1", (user_id,)).fetchone()
+        _c.close()
+        if _need:
+            _c = get_db_conn(wait_for_lock=True)
+            backfill_order_pnl(_c, user_id)
+            _c.close()
+    except Exception as e:
+        print(f'[模拟盘] 历史盈亏回填失败（忽略）: {type(e).__name__}: {e}')
     positions = _load_positions(user_id)
     cash_v, mv, total, day_start, day_pnl = await _portfolio(user_id, positions)
     qmap = await _quotes([p['symbol'] for p in positions])

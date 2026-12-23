@@ -258,6 +258,125 @@
         </div>
       </section>
 
+      <!-- 今日盘中（实时，2026-12-21）：用户「当天盘中看不到操作，别人还以为是收盘后按具体
+           情况才买的，可信度差点」。只做只读实时预览（当日主表推荐 + 实时行情 + 今日批次留痕），
+           不改回测口径；收盘后 16:20 监控点 / 18:15 日K同步仍以正式数字为准。 -->
+      <section class="bt-card">
+        <header class="bt-card-h">
+          <h3>今日盘中（实时）</h3>
+          <div class="bt-live-h">
+            <span v-if="live" class="bt-live-ts">
+              {{ live.serverTime.slice(11) }} · {{ live.phaseLabel }}
+              <template v-if="live.isTradingDay">· 日K最新 {{ (live.lastKlineDate || '—').slice(5) }}</template>
+            </span>
+            <button class="bt-mini" @click="loadLive()">刷新</button>
+          </div>
+        </header>
+        <div v-if="liveLoading && !live" class="bt-note">正在拉实时行情…</div>
+        <div v-else-if="liveError" class="bt-error">{{ liveError }}</div>
+        <template v-else-if="live">
+          <div v-if="!live.isTradingDay" class="bt-note">{{ live.notes[0] || '今日休市' }}</div>
+          <template v-else>
+            <div class="bt-live-block">
+              <div class="bt-live-t">
+                今日推荐
+                <em v-if="live.todayRecsTime">
+                  主表生成于 {{ live.todayRecsTime }}（批次 {{ live.todayRecsBatch }}）·
+                  {{ live.isFinal ? '14:45 末批已定' : '14:45 末批才定' }}
+                </em>
+              </div>
+              <div v-if="live.todayRecs.length" class="bt-td-scroll">
+                <table class="bt-table bt-td-t">
+                  <thead>
+                    <tr>
+                      <th class="bt-name">代码</th>
+                      <th class="bt-name">名称</th>
+                      <th>推荐价</th>
+                      <th>现价</th>
+                      <th>现涨幅</th>
+                      <th class="bt-name">盘中状态</th>
+                      <th class="bt-name" title="当日形态：收盘封死 / 触板未封住 / 未触板 / 一字买不到。鼠标悬停看这档形态的历史胜率与均值">当日形态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="r in live.todayRecs" :key="r.symbol">
+                      <td class="bt-name bt-code">{{ r.symbol }}</td>
+                      <td class="bt-name">{{ r.name }}</td>
+                      <td>{{ r.price ? r.price.toFixed(2) : '—' }}</td>
+                      <td>{{ r.live ? r.live.price.toFixed(2) : '—' }}</td>
+                      <td :class="signCls(r.live ? r.live.changePct : null)">
+                        {{ r.live ? pct(r.live.changePct) : '—' }}
+                      </td>
+                      <td class="bt-name bt-live-st">{{ r.statusText }}</td>
+                      <td class="bt-name bt-shape" :title="shapeTip(r.shape)">{{ r.shape || '—' }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p v-else class="bt-fine">今天还没出推荐（首批 09:45 生成；若为空仓则当日无票）。</p>
+            </div>
+
+            <div v-if="live.dueSells.length" class="bt-live-block">
+              <div class="bt-live-t">
+                昨日推荐 · 今日卖出
+                <em>
+                  推荐日 {{ (live.prevRecDate || '').slice(5) }}，{{ live.mode === 'close' ? '尾盘卖按现价预估' : '开盘卖按今开' }}；
+                  毛收益未扣费，收盘后以逐笔明细为准
+                </em>
+              </div>
+              <div class="bt-td-scroll">
+                <table class="bt-table bt-td-t">
+                  <thead>
+                    <tr>
+                      <th class="bt-name">代码</th>
+                      <th class="bt-name">名称</th>
+                      <th>买入价</th>
+                      <th>今开</th>
+                      <th>现价</th>
+                      <th>今开卖</th>
+                      <th>现价卖</th>
+                      <th class="bt-name">盘中状态</th>
+                      <th class="bt-name" title="这一笔**买入日**的当日形态（鼠标悬停看该形态历史胜率与均值）">买入日形态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="r in live.dueSells" :key="r.symbol">
+                      <td class="bt-name bt-code">{{ r.symbol }}</td>
+                      <td class="bt-name">{{ r.name }}</td>
+                      <td>{{ r.buyPrice == null ? '—' : r.buyPrice.toFixed(2) }}</td>
+                      <td>{{ r.open == null ? '—' : r.open.toFixed(2) }}</td>
+                      <td>{{ r.price == null ? '—' : r.price.toFixed(2) }}</td>
+                      <td :class="signCls(r.retOpenPct)">{{ r.retOpenPct == null ? '—' : pct(r.retOpenPct) }}</td>
+                      <td :class="signCls(r.retNowPct)">{{ r.retNowPct == null ? '—' : pct(r.retNowPct) }}</td>
+                      <td class="bt-name bt-live-st">{{ r.statusText }}</td>
+                      <td class="bt-name bt-shape" :title="shapeTip(r.shape)">{{ r.shape || '—' }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div v-if="live.batches.length" class="bt-live-batches">
+              <span class="bt-live-bt">今日批次留痕</span>
+              <span v-for="(b, i) in live.batches" :key="i" class="bt-live-b">
+                <b>{{ b.time }}</b>
+                <template v-if="b.stocks.length">
+                  {{ b.stocks.map(s => s.name + (s.score != null ? '(' + s.score + ')' : '')).join('、') }}
+                </template>
+                <template v-else>空仓</template>
+              </span>
+            </div>
+
+            <p class="bt-fine">
+              为什么盘中就能看到：推荐在 09:45 / 10:00 / 13:30 / 14:05 / 14:45 分批生成并即时落库
+              （上面「生成于」就是主表那一批的落库时间，主表保留当日评分最高的一批）；买入价＝当日记录价、
+              次日开盘卖。这里用实时行情算的是**盘中预览**：一字涨停（全天最低价贴涨停价）会按规则剔除，
+              盘中开过板回封的按默认口径可买；收盘后 16:20 监控点、18:15 日K同步会把正式数字并进上面的曲线和逐笔明细。
+            </p>
+          </template>
+        </template>
+      </section>
+
       <!-- 逐笔成交明细（2026-12-04）：用户原话"只有曲线没有买卖记录，无法信服"。
            所以它默认就加载、默认展开，不用点任何按钮；口径跟主卡那条线完全同一套引擎
            （rec_sim.plan/run），切"次日尾盘卖"能看到同一批票换卖法的真实差别。 -->
@@ -282,6 +401,9 @@
             >
               {{ tdStrict ? '严格封板' : '乐观口径' }}
             </button>
+            <button class="bt-mini bt-td-refresh" title="重新算一遍明细（盘中持仓中那几行会跟着变）" @click="loadTrades(tdMode)">
+              刷新
+            </button>
           </div>
         </header>
 
@@ -297,6 +419,10 @@
             <span>均笔 <b :class="signCls(td.summary.avgEqual)">{{ pct(td.summary.avgEqual) }}</b></span>
             <span>最大回撤 <b class="loss">−{{ td.summary.mdd }}%</b></span>
             <span>剔除 <b>{{ td.summary.skipped }}</b> 笔</span>
+            <span v-if="td.summary.openCount" class="bt-td-open">
+              持仓中 <b>{{ td.summary.openCount }}</b> 笔 · 成本 <b>{{ fmt(td.summary.openCost) }}</b>
+              <i>（买入已发生，卖出待定，不计入已实现）</i>
+            </span>
           </div>
 
           <!-- 桌面端让表格铺满卡片宽度（原来 display:block 的 table 只按内容收缩，
@@ -317,34 +443,36 @@
                   <th>回款</th>
                   <th>盈亏</th>
                   <th>收益率</th>
+                  <th class="bt-name" title="这一笔买入日的当日形态（鼠标悬停看该形态历史胜率与均值）">形态</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="r in tdRows" :key="r.buyDate + r.symbol">
+                <tr v-for="r in tdRows" :key="r.buyDate + r.symbol" :class="{ 'bt-td-openrow': r.open }">
                   <td class="bt-name">{{ (r.buyDate || '').slice(5) }}</td>
-                  <td class="bt-name">{{ (r.sellDate || '').slice(5) }}</td>
+                  <td class="bt-name">{{ r.open ? '待卖' : (r.sellDate || '').slice(5) }}</td>
                   <td class="bt-name bt-code">{{ r.symbol }}</td>
                   <td class="bt-name">{{ r.name }}</td>
                   <td v-if="regime" class="bt-name">{{ r.regime || '—' }}</td>
                   <td>{{ r.buyPrice.toFixed(2) }}</td>
-                  <td>{{ r.sellPrice.toFixed(2) }}</td>
+                  <td>{{ r.sellPrice == null ? '—' : r.sellPrice.toFixed(2) }}</td>
                   <td>{{ r.shares }}</td>
                   <td>{{ fmt(r.cost) }}</td>
-                  <td>{{ fmt(r.proceeds) }}</td>
-                  <td :class="signCls(r.pnl)">{{ signed(r.pnl) }}</td>
-                  <td :class="signCls(r.ret)">{{ pct(r.ret) }}</td>
+                  <td>{{ r.proceeds == null ? '—' : fmt(r.proceeds) }}</td>
+                  <td :class="signCls(r.pnl)">{{ r.pnl == null ? '—' : signed(r.pnl) }}</td>
+                  <td :class="signCls(r.ret)">{{ r.ret == null ? '—' : pct(r.ret) }}</td>
+                  <td class="bt-name bt-shape" :title="shapeTip(r.shape)">{{ r.shape || '—' }}</td>
                 </tr>
               </tbody>
             </table>
           </div>
           <!-- 2026-12-07 用户反馈「只能一直点再显示50笔，无法回到上一步」：
                展开后给「上一步」按 50 笔回退；已全部展开时给「收起」回到首屏 15 笔。 -->
-          <div v-if="td.rows.length > 15" class="bt-td-more">
+          <div v-if="tdTotalRows > 15" class="bt-td-more">
             <button v-if="tdLimit > 15" class="bt-mini bt-td-back" @click="tdLimitBack">
               ← 上一步（少 50 笔）
             </button>
-            <button v-if="td.rows.length > tdRows.length" class="bt-mini" @click="tdLimit += 50">
-              再显示 50 笔（已显示 {{ tdRows.length }} / {{ td.rows.length }}）
+            <button v-if="tdTotalRows > tdRows.length" class="bt-mini" @click="tdLimit += 50">
+              再显示 50 笔（已显示 {{ tdRows.length }} / {{ tdTotalRows }}）
             </button>
             <button v-else-if="tdLimit > 15" class="bt-mini bt-td-back" @click="tdLimit = 15">
               收起（回到 15 笔）↑
@@ -356,6 +484,68 @@
             100 股一手，所以高价票会少买——这就是曲线本身的口径，不是另算一套。
             价格为前复权价、按两位显示，成本/回款/盈亏是精确值；逐笔盈亏合计与「期末−期初」逐分对齐。
           </p>
+          <p class="bt-fine">
+            <b>「持仓中·卖出待定」的行</b>（2026-12-22）：买入已经发生、卖出还没定的那几笔 ——
+            当天还在盘中（当日日K要等 18:15~20:15 才入库，这里用实时行情合成）或次日K还没入库。
+            卖出日/卖价/回款/盈亏一律留空（没发生的事不编数），<b>不计入</b>「笔成交/期末/已实现/胜率」
+            这些头条数字（那些仍只统计已平仓，与曲线逐分相等）；等次日K入库，同一笔自动变成完整的一行。
+            打开「尾盘区间买入」时同样按区间口径逐根 5 分钟线判成交。
+          </p>
+
+          <!-- 当日形态分层（2026-12-22）：形态是实测上唯一有区分度的维度
+               （评分 ≥70 档 t=0.01 已否证）。这里把"本窗口的真实分布"与
+               "历史实测分层"一起摆出来，只描述事实，不改任何判据。 -->
+          <div class="bt-shape-block">
+            <div class="bt-live-t">
+              当日形态分层
+              <em>形态＝买入日当天的封板状态；悬停表格里的「形态」列看每档的历史胜率与均值</em>
+            </div>
+            <div v-if="shapeStatsRows.length" class="bt-td-scroll">
+              <table class="bt-table bt-td-t">
+                <thead>
+                  <tr>
+                    <th class="bt-name">形态</th>
+                    <th>本窗口笔数</th>
+                    <th>本窗口胜率</th>
+                    <th>本窗口均笔</th>
+                    <th>历史笔数</th>
+                    <th>历史胜率</th>
+                    <th>历史均笔</th>
+                    <th>历史 t</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="s in shapeStatsRows" :key="s.shape">
+                    <td class="bt-name">{{ s.shape }}</td>
+                    <td>{{ s.now.n }}</td>
+                    <td :class="signCls(s.now.meanRet)">{{ s.now.winRate == null ? '—' : s.now.winRate + '%' }}</td>
+                    <td :class="signCls(s.now.meanRet)">{{ s.now.meanRet == null ? '—' : pct(s.now.meanRet) }}</td>
+                    <td>{{ s.hist.n }}</td>
+                    <td :class="signCls(s.hist.meanRet)">{{ s.hist.winRate == null ? '—' : s.hist.winRate + '%' }}</td>
+                    <td :class="signCls(s.hist.meanRet)">{{ s.hist.meanRet == null ? '—' : pct(s.hist.meanRet) }}</td>
+                    <td>{{ s.hist.t == null ? '—' : s.hist.t }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p v-else class="bt-fine">本窗口还没有可分档的已平仓成交（持仓中的笔不计入分档）。</p>
+            <p class="bt-fine">
+              <b>历史数字的口径</b>：{{ shapeHistory.window }}，{{ shapeHistory.source }}；
+              实测日 {{ shapeHistory.asOf }}。
+              {{ shapeHistory.note }}
+            </p>
+            <p class="bt-fine">
+              <b>前向对照</b>：{{ shapeForward.verdict }}
+              <i>（{{ shapeForward.rule }}；影子腿口径＝推荐价→次日开盘，与上面「买价→卖价」不是同一口径，不可相减）</i>
+              <template v-if="shapeForward.days">
+                <br />已攒 {{ shapeForward.days }} 个交易日 /
+                <template v-for="(v, k) in shapeForward.states" :key="k">
+                  {{ k }} n={{ v.rows }} 胜率 {{ v.winRate == null ? '—' : v.winRate + '%' }}
+                  均值 {{ v.meanRet == null ? '—' : pct(v.meanRet) }}；
+                </template>
+              </template>
+            </p>
+          </div>
 
           <details class="bt-td-skip">
             <summary>被剔除的 {{ td.skipped.length }} 笔：没买进去的票，逐条列原因</summary>
@@ -694,13 +884,16 @@
 </template>
 
 <script setup>
-  import { ref, computed, onMounted } from 'vue'
+  import { ref, computed, onMounted, onUnmounted } from 'vue'
   import { apiFetch } from '../../utils/helpers'
   import { domainOf, xAt, yAt, polyline, gridValues, rollingAvg, weightedRate } from '../../utils/chart'
 
   // 回测口径开关持久化（2026-12-05，用户「开关不应该是开启后永久生效吗？为什么每次刷新都是默认关」）。
   // 只存这一个页面/这一个浏览器，不改全局默认——首次访问仍是关（历史基准口径）。
   // 隐私模式 / 禁用存储时 try/catch 降级成"本次会话内有效"，不让页面崩。
+  // 2026-12-23：用户反馈"打开后每次重启又关了"——localStorage 按 origin 隔离，
+  // 换访问地址/清缓存/换浏览器就丢。改为按账号存服务端（/api/ui-prefs），
+  // localStorage 保留作即时渲染与离线兜底，服务端有值时以服务端为准。
   const KEY_PREFIX = 'gupiao.bt.'
   function readPref(key) {
     try {
@@ -714,6 +907,32 @@
       localStorage.setItem(KEY_PREFIX + key, on ? '1' : '0')
     } catch (e) {
       // 存储不可用时静默降级：开关本次会话内仍生效，只是刷新后回到默认
+    }
+  }
+  function saveServerPref(key, on) {
+    apiFetch('/api/ui-prefs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key, value: on ? '1' : '0' }),
+      timeout: 4000,
+    }).catch(() => { /* 写失败静默：localStorage 仍生效，下次切换再同步 */ })
+  }
+  async function loadServerPrefs() {
+    try {
+      const d = await apiFetch('/api/ui-prefs', { timeout: 3000 })
+      const remote = (d && d.data) || {}
+      for (const [key, refObj] of [['regime', regime], ['window', useWindow]]) {
+        if (Object.prototype.hasOwnProperty.call(remote, key)) {
+          const on = remote[key] === '1'
+          refObj.value = on
+          writePref(key, on)
+        } else if (readPref(key)) {
+          // 老用户本地已开、服务端尚无记录：把本地选择迁上去，避免升级后丢失
+          saveServerPref(key, true)
+        }
+      }
+    } catch (e) {
+      /* 服务端偏好读不到：继续用 localStorage 初值 */
     }
   }
 
@@ -763,6 +982,7 @@
   function toggleRegime() {
     regime.value = !regime.value
     writePref('regime', regime.value)
+    saveServerPref('regime', regime.value)
     loadSim(!!bench.value, true)
     loadTrades(tdMode.value)
   }
@@ -794,6 +1014,7 @@
   function toggleWindow() {
     useWindow.value = !useWindow.value
     writePref('window', useWindow.value)
+    saveServerPref('window', useWindow.value)
     loadSim(!!bench.value, true)
     loadTrades(tdMode.value)
   }
@@ -813,8 +1034,18 @@
   // 首屏 15 条（2026-12-04 用户反馈）：50 条把页面拉太长，看最近两三周足够，
   // 想往后翻再点"再显示 50 笔"。
   const tdLimit = ref(15)
-  const tdRows = computed(() =>
-    ((td.value && td.value.rows) || []).slice().reverse().slice(0, tdLimit.value)
+  // 2026-12-22：「买入是买入，卖出时卖出，不必成对出现」—— 持仓中的行（买入已发生、
+  // 卖出还没定：盘中实时、或次日K未入库）排在最上面（它们是最近发生的），
+  // 已平仓的照旧倒序（最近在上）。持仓中的行不进「笔成交/已实现」那些头条数字。
+  const tdOpenRows = computed(() => ((td.value && td.value.openRows) || []))
+  const tdRows = computed(() => {
+    const opens = ((td.value && td.value.openRows) || [])
+    const closed = ((td.value && td.value.rows) || []).slice().reverse()
+    return [...opens, ...closed].slice(0, tdLimit.value)
+  })
+  // 「再显示 50 笔」的分母：持仓中的也算一笔（它们就在最上面）
+  const tdTotalRows = computed(() =>
+    ((td.value && td.value.rows) || []).length + ((td.value && td.value.openRows) || []).length
   )
   // 回退一步：tdLimit 只会是 15 + 50n（加载时重置为 15），所以减 50 一定回到
   // 上一次真正点过的档位，不会被 rows.length 截断成 49 这种奇怪的中间态。
@@ -826,32 +1057,101 @@
     const n = Number(v) || 0
     return `${n > 0 ? '+' : n < 0 ? '−' : ''}${Math.abs(Math.round(n)).toLocaleString('zh-CN')}`
   }
-  async function loadTrades(mode) {
-    tdLoading.value = true
+  async function loadTrades(mode, silent = false) {
+    if (!silent) tdLoading.value = true
     tdError.value = ''
     try {
       const d = await apiFetch(
         `/api/recommend-sim-trades?months=${months.value}&mode=${mode}&capital=${capital}` +
           `&regime=${regime.value ? 1 : 0}&strict=${tdStrict.value ? 1 : 0}` +
-          `&window=${useWindow.value ? '14:30-14:57' : ''}`,
+          `&window=${useWindow.value ? '14:30-14:57' : ''}&with_open=1`,
         { timeout: 30000 }   // 与主曲线同一套引擎，冷算同样可能超过默认 10s
       )
       td.value = d.data
-      tdLimit.value = 15
+      // 静默刷新（盘中 30 秒轮询）不重置用户展开的档位，否则每 30 秒把表格弹回 15 行
+      if (!silent) tdLimit.value = 15
     } catch (e) {
-      tdError.value = '逐笔成交明细加载失败：' + (e.message || e)
+      if (!silent || !td.value) tdError.value = '逐笔成交明细加载失败：' + (e.message || e)
     } finally {
-      tdLoading.value = false
+      if (!silent) tdLoading.value = false
     }
   }
   function switchTd(mode) {
     if (tdMode.value === mode) return
     tdMode.value = mode
     loadTrades(mode)
+    loadLive(true)
   }
   function switchTdStrict() {
     tdStrict.value = !tdStrict.value
     loadTrades(tdMode.value)
+    loadLive(true)
+  }
+
+  // ── 当日形态（2026-12-22）────────────────────────────────────────────
+  // 形态＝**买入日**当天的封板状态：收盘封死 / 触板未封住（炸板）/ 未触板 / 一字买不到。
+  // 调研实测（尾盘买→次日开盘卖、扣双边费、剔除一字板）：形态的区分度远大于评分
+  // （评分 ≥70 档 t=0.01，已否证）；唯一稳的正形态是「收盘封死」，但它依赖
+  // "尾盘排板真能成交"——日K分辨不出，所以**只摆事实、不改判据**。
+  const SHAPE_ORDER = ['收盘封死', '触板未封住', '未触板', '一字买不到', '盘中封板', '盘中触板']
+  const shapeHistory = computed(() => (td.value && td.value.shapeHistory) || (live.value && live.value.shapeHistory) || {})
+  const shapeForward = computed(() => (td.value && td.value.shapeForward) || (live.value && live.value.shapeForward) || {})
+  // 本窗口分档（后端算好，前端只摆）：与历史分层并排，一眼看出"这批票里好形态占多少"
+  const shapeStatsRows = computed(() => {
+    const now = ((td.value && td.value.shapeStats) || {}).shapes || {}
+    const hist = shapeHistory.value.rows || {}
+    const keys = [...new Set([...SHAPE_ORDER, ...Object.keys(now)])]
+    return keys
+      .filter(k => now[k] || hist[k])
+      .map(k => ({
+        shape: k,
+        now: now[k] || { n: 0, winRate: null, meanRet: null },
+        hist: hist[k] || { n: '—', winRate: null, meanRet: null, t: null },
+      }))
+  })
+  // 悬停提示：这档形态的历史胜率/均值/笔数 + 当前窗口的实测
+  function shapeTip(shape) {
+    if (!shape) return ''
+    const hist = (shapeHistory.value.rows || {})[shape]
+    const now = (((td.value && td.value.shapeStats) || {}).shapes || {})[shape]
+    const out = ['当日形态：' + shape]
+    if (hist && hist.n !== '—' && hist.n != null) {
+      const sgn = hist.meanRet > 0 ? '+' : ''
+      out.push('历史（' + (shapeHistory.value.window || '历史样本') + '）：' + hist.n + ' 笔 / 胜率 ' + hist.winRate + '% / 均值 ' + sgn + hist.meanRet + '%' + (hist.t != null ? ' / t=' + hist.t : ''))
+    } else {
+      out.push('历史样本里没有这一档')
+    }
+    if (now) {
+      const sgn = now.meanRet > 0 ? '+' : ''
+      out.push('本窗口：' + now.n + ' 笔 / 胜率 ' + now.winRate + '% / 均值 ' + sgn + now.meanRet + '%')
+    }
+    out.push('形态只描述历史分布，不构成买卖建议；本页不改任何判据')
+    return out.join('\n')
+  }
+
+  // 今日盘中（实时，2026-12-21）：用户「当天盘中看不到操作，可信度差点」。
+  // 只读预览：当日主表推荐 + 实时行情 + 今日批次留痕；盘中每 30 秒静默刷新，
+  // 非交易时段不轮询（页面开着也不空打接口）。
+  const live = ref(null)
+  const liveLoading = ref(false)
+  const liveError = ref('')
+  let liveTimer = null
+  const LIVE_PHASES = ['auction', 'morning', 'lunch', 'mid', 'tail']
+  async function loadLive(silent = false) {
+    if (!silent) liveLoading.value = true
+    liveError.value = ''
+    try {
+      const d = await apiFetch(
+        `/api/recommend-sim-live?mode=${tdMode.value}&strict=${tdStrict.value ? 1 : 0}`,
+        { timeout: 15000 }
+      )
+      if (d && d.data) live.value = d.data
+      else if (d && d.detail) liveError.value = '盘中实时板加载失败：' + d.detail
+    } catch (e) {
+      if (!live.value) liveError.value = '盘中实时板加载失败：' + (e.message || e)
+    } finally {
+      liveLoading.value = false
+    }
   }
 
   const W = 760,
@@ -1258,10 +1558,22 @@
   }
 
   onMounted(async () => {
+    // 先把账号的查看偏好从服务端读回（覆盖 localStorage 初值），再按真值出曲线，
+    // 避免首屏先按默认关算一次又重算（2026-12-23）
+    await loadServerPrefs()
     // 曲线先出（服务端 30 分钟缓存里就那份），同期等权背景要再多 2~3 秒 → 后台补，
     // 不挡首屏；但**必须自动补**，否则默认态只有绝对收益，满屏负数没参照（2026-11-02 改）
     await loadSim(false)
     loadTrades(tdMode.value) // 与曲线并行拉，不挡首屏
+    loadLive() // 今日盘中（实时）：首屏就拉，证明不是收盘后才挑的
+    liveTimer = setInterval(() => {
+      const ph = live.value && live.value.phase
+      if (ph && LIVE_PHASES.includes(ph) && !document.hidden) {
+        loadLive(true)
+        // 2026-12-22：明细里的「持仓中」行也要跟着刷新 —— 盘中封板状态、买价都会变
+        loadTrades(tdMode.value, true)
+      }
+    }, 30000)
     loadBench()
     loadExcess()
     loadLab()
@@ -1293,6 +1605,11 @@
     } catch (e) {
       /* 影子对照是监控，读不到就整块不显示 */
     }
+  })
+
+  onUnmounted(() => {
+    if (liveTimer) clearInterval(liveTimer)
+    liveTimer = null
   })
 </script>
 
@@ -1672,6 +1989,26 @@
     font-variant-numeric: tabular-nums;
     color: var(--text-tertiary);
   }
+  /* 持仓中（2026-12-22）：买入已发生、卖出待定 —— 左侧竖线标出，不靠红绿讲收益故事 */
+  .bt-td-t tbody tr.bt-td-openrow {
+    box-shadow: inset 3px 0 0 var(--accent-info);
+  }
+  .bt-td-t tbody tr.bt-td-openrow td {
+    color: var(--text-secondary);
+  }
+  .bt-td-open {
+    color: var(--text-secondary);
+  }
+  .bt-td-open i {
+    font-style: normal;
+    color: var(--text-tertiary);
+  }
+  .bt-td-refresh {
+    font-size: 11px;
+    padding: 4px 10px;
+    min-height: 28px;
+    cursor: pointer;
+  }
   .bt-td-more {
     display: flex;
     justify-content: center;
@@ -1782,6 +2119,73 @@
     background: var(--bg-primary);
     padding: 1px 4px;
     border-radius: 3px;
+  }
+
+  /* 今日盘中（实时，2026-12-21）：只读预览块，样式与逐笔明细同一套表 */
+  .bt-live-h {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .bt-live-ts {
+    font-size: 11px;
+    color: var(--text-tertiary);
+    font-variant-numeric: tabular-nums;
+  }
+  .bt-live-block {
+    margin-top: 6px;
+  }
+  .bt-live-t {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin: 6px 0 4px;
+  }
+  .bt-live-t em {
+    font-style: normal;
+    font-weight: 400;
+    font-size: 10px;
+    color: var(--text-tertiary);
+    margin-left: 6px;
+  }
+  .bt-live-st {
+    white-space: normal;
+    color: var(--text-secondary);
+  }
+  /* 当日形态（2026-12-22）：形态列用等宽小字，鼠标悬停出历史胜率/均值 */
+  .bt-shape {
+    white-space: normal;
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: help;
+  }
+  .bt-shape-block {
+    margin-top: 10px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--border-color);
+  }
+  .bt-live-batches {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    margin: 8px 0 4px;
+    padding: 6px 8px;
+    background: var(--bg-tertiary);
+    border: 1px dashed var(--border-color);
+    border-radius: var(--radius-sm);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .bt-live-bt {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .bt-live-b b {
+    font-weight: 600;
+    color: var(--accent-info);
+    margin-right: 3px;
+    font-variant-numeric: tabular-nums;
   }
 
   @media (max-width: 760px) {

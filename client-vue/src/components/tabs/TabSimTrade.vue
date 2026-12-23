@@ -196,6 +196,7 @@
             <th>名称</th>
             <th class="hide-sm">建议价</th>
             <th>成交价</th>
+            <th>盈亏金额</th>
             <th>数量</th>
             <th class="hide-sm time-col">操作时间</th>
             <th class="reason">来源 / 拒绝原因</th>
@@ -215,6 +216,13 @@
             </td>
             <td class="num hide-sm">{{ o.proposed_price }}</td>
             <td class="num">{{ o.filled_price || '-' }}</td>
+            <!-- 2026-12-22：卖出成交显示已实现盈亏金额（按成交时持仓成本算，模拟盘不计费） -->
+            <td class="num" :class="o.realized_pnl > 0 ? 'up' : (o.realized_pnl < 0 ? 'down' : '')">
+              <template v-if="o.side === 'sell' && o.status === 'filled' && o.realized_pnl != null">
+                {{ o.realized_pnl >= 0 ? '+' : '' }}{{ fmtNum(o.realized_pnl) }}
+              </template>
+              <template v-else>—</template>
+            </td>
             <td class="num">{{ o.filled_qty || o.proposed_qty }}</td>
             <!-- 操作时间：成交单显示成交时间(filled_at)，其余显示生成时间(created_at) -->
             <td class="num hide-sm mono time-col">{{ fmtOpTime(o.filled_at || o.created_at) }}</td>

@@ -386,15 +386,23 @@ def _mk(_bt):
     return _s
 
 
-_over = _mk({'buyTiming': {'buyHigh': 15.10, 'overPct': 2.06}})
-_in = _mk({'buyTiming': {'buyHigh': 15.60, 'overPct': -1.2}})
+_over = _mk({'buyTiming': {'buyHigh': 15.10, 'buyLow': 14.95, 'overPct': 2.06}})
+_in = _mk({'buyTiming': {'buyHigh': 15.60, 'buyLow': 15.45, 'overPct': -1.2}})
 _miss = _mk({'buyTiming': {'buyHigh': 15.10}})
-ck('高于买入上限' in _push_mod._fmt_markdown([_over], 't')
-   and '不追现价' in _push_mod._fmt_markdown([_over], 't'),
+_over_txt = _push_mod._fmt_markdown([_over], 't')
+ck('高于买入上限' in _over_txt and '不追现价' in _over_txt,
    '超价 → 文案写明"高于买入上限…不追现价"')
-ck('在买入区间内' in _push_mod._fmt_markdown([_in], 't'), '区间内 → 写"在买入区间内"')
+ck('买入区间 14.95~15.1' in _over_txt,
+   '超价行同时显示买入区间（buyLow~buyHigh）')
+_in_txt = _push_mod._fmt_markdown([_in], 't')
+ck('在买入区间内' in _in_txt, '区间内 → 写"在买入区间内"')
+ck('买入区间 15.45~15.6' in _in_txt, '区间内行也显示买入区间')
 ck('买入上限' not in _push_mod._fmt_markdown([_miss], 't'),
    '缺 overPct → 不写这行（不编数）')
+_over_nolow = _mk({'buyTiming': {'buyHigh': 15.10, 'overPct': 2.06}})
+ck('高于买入上限 15.1（超价 2.06%）' in _push_mod._fmt_markdown([_over_nolow], 't')
+   and '买入区间' not in _push_mod._fmt_markdown([_over_nolow], 't'),
+   '缺 buyLow → 退回旧文案，不编区间')
 _push_mod.WECOM_PUSH_OVERPRICE_NOTE = False
 ck('买入上限' not in _push_mod._fmt_markdown([_over], 't'),
    '开关关掉 → 文案逐字节等于改造前')

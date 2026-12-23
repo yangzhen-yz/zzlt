@@ -391,6 +391,55 @@ SPEC: List[Dict[str, Any]] = [
         'impact': None,
     },
     {
+        'key': 'leader_reseal_enabled', 'cfg': 'LEADER_RESEAL_ENABLED', 'kind': 'bool',
+        'label': '龙头「分歧转一致」推送（反包封板/反包突破）', 'group': '推送', 'live': True,
+        'note': '独立于 60 秒主推送：盘中 09:31~14:57 每 30 秒盯「近 10 日最高连板≥2」的龙头，'
+                '在近 3 日出现分歧（炸板/大跌≤-5%/断板收阴或冲高回落）且昨日未封板后，'
+                '今日反包封板（现价≥涨停价）或反包突破（站上近 3 日高点、涨幅≥3%、量比≥1.5、'
+                '现价≥今开）即推企业微信。所有触发（含被额度/冷却拦下）落 leader_reseal_log。'
+                '关掉＝不扫不发，等于没这项（不动主推送的池/闸门/评分/额度）',
+        'impact': None,
+    },
+    {
+        'key': 'leader_reseal_daily_limit', 'cfg': 'LEADER_RESEAL_DAILY_LIMIT', 'kind': 'int',
+        'label': '龙头反包推送每天最多只数', 'group': '推送', 'live': True,
+        'min': 1, 'max': 10, 'step': 1, 'unit': '只',
+        'note': '与 60 秒主推送的额度分开算；超出的触发只落库（reason=quota）不推',
+        'impact': None,
+    },
+    {
+        'key': 'leader_reseal_min_lianban', 'cfg': 'LEADER_RESEAL_MIN_LIANBAN', 'kind': 'int',
+        'label': '龙头门槛：近 10 日最高连板 ≥', 'group': '推送', 'live': True,
+        'min': 2, 'max': 5, 'step': 1, 'unit': '板',
+        'note': '只认日K能验证的连板高度（收盘=涨停价才算封板）。调到 3 更严（只做空间板），'
+                '调到 2 覆盖首波 2 板后分歧反包的票',
+        'impact': None,
+    },
+    {
+        'key': 'leader_reseal_cooldown_trade_days', 'cfg': 'LEADER_RESEAL_COOLDOWN_TRADE_DAYS',
+        'kind': 'int', 'label': '同票多少交易日内不重复推', 'group': '推送', 'live': True,
+        'min': 1, 'max': 10, 'step': 1, 'unit': '交易日',
+        'note': '默认 2＝同一只票不连推两天、隔日反包可再推；调 5 相当于一波只推一次',
+        'impact': None,
+    },
+    {
+        'key': 'leader_reseal_breakout_min_gain', 'cfg': 'LEADER_RESEAL_BREAKOUT_MIN_GAIN',
+        'kind': 'float', 'label': '反包突破触发最低涨幅（%）', 'group': '推送', 'live': True,
+        'min': 0, 'max': 9, 'step': 0.5, 'unit': '%',
+        'note': '「反包突破（半路确认，涨停前推、还有买入空间）」这一路的最低当日涨幅，默认 5%；'
+                '不再要求站上近 3 日最高价（深跌反包票够不到），只要求涨幅≥此值、量比、阳线且距涨停≥1%。'
+                '反包封板（reseal）不看它。调高＝更晚确认但假突破更少',
+        'impact': None,
+    },
+    {
+        'key': 'leader_reseal_breakout_min_vol_ratio', 'cfg': 'LEADER_RESEAL_BREAKOUT_MIN_VOL_RATIO',
+        'kind': 'float', 'label': '反包突破触发最低量比', 'group': '推送', 'live': True,
+        'min': 0.5, 'max': 5, 'step': 0.1, 'unit': '倍',
+        'note': '反包突破这一路的量比下限（封板触发不看量比）；早盘量比口径偏大，'
+                '09:31~09:35 的触发请当作弱转强高开信号看待',
+        'impact': None,
+    },
+    {
         'key': 'snapshot_enabled', 'cfg': 'STRATEGY_SNAPSHOT_ENABLED', 'kind': 'bool',
         'label': '记录策略决策快照', 'group': '策略快照', 'live': True,
         'note': '每批次把"扫了谁/每只多少分/走到哪一步/为什么被挡/当天情绪档"落一张表。'

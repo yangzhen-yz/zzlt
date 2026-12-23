@@ -88,3 +88,33 @@ async def reset_setting_api(key: str, user: Dict = Depends(current_user)):
         raise HTTPException(status_code=400, detail=res.get('error') or '清除失败')
     return {"success": True, "data": res}
 
+
+# ========== 用户级 UI 查看偏好（2026-12-23） ==========
+# 与 app_settings 的区别：这是"每个账号自己的页面开关"（回测页按行情调仓/区间买入），
+# 谁登录谁能改自己的，绝不影响别人、不改选股/下单口径。存服务端跟账号走，
+# 解决原来只存 localStorage 时换地址/清缓存/重启又回到默认关的问题。
+@router.get("/api/ui-prefs", tags=["配置"])
+async def get_ui_prefs_api(user: Dict = Depends(current_user)):
+    from services.support import ui_prefs as U
+    try:
+        data = U.get_all(int(user['id']))
+    except Exception:
+        data = {}
+    return {"success": True, "data": data}
+
+
+@router.post("/api/ui-prefs", tags=["配置"])
+async def set_ui_pref_api(request: Request, user: Dict = Depends(current_user)):
+    from services.support import ui_prefs as U
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail='请求体不是合法 JSON')
+    key = str(body.get('key') or '')
+    if key not in U.ALLOWED_KEYS:
+        raise HTTPException(status_code=400, detail=f'不允许修改的 UI 偏好项: {key}')
+    ok = U.set_value(int(user['id']), key, body.get('value'))
+    if not ok:
+        raise HTTPException(status_code=400, detail='写入失败')
+    return {"success": True, "data": {"key": key, "value": U.get_all(int(user['id'])).get(key, '0')}}
+
