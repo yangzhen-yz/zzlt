@@ -89,6 +89,8 @@ _DDL_ROWS = '''CREATE TABLE IF NOT EXISTS strategy_snapshot (
     rev20          REAL,
     vol_shrink     REAL,
     rev20_shadow   TEXT,
+    anti_drop_pct  REAL,
+    anti_drop      TEXT,
     decision_note  TEXT,
     created_at     TEXT
 )'''
@@ -128,6 +130,7 @@ def ensure_tables(conn):
     for _col, _typ in (('shadow_note', 'TEXT'), ('mode', 'TEXT'),
                        ('rps', 'REAL'), ('rps_shadow', 'TEXT'),
                        ('rev20', 'REAL'), ('vol_shrink', 'REAL'), ('rev20_shadow', 'TEXT'),
+                       ('anti_drop_pct', 'REAL'), ('anti_drop', 'TEXT'),
                        ('decision_note', 'TEXT')):
         if _col not in have:
             conn.execute(f'ALTER TABLE strategy_snapshot ADD COLUMN {_col} {_typ}')
@@ -166,7 +169,8 @@ _COLS = ('snap_date', 'batch', 'symbol', 'name', 'rank', 'stage', 'blocked_by',
          'weibi', 'outer_ratio', 'amplitude', 'factors', 'inputs', 'source',
          'mode', 'timing', 'matrix', 'matrix_why', 'shadow_note', 'concept',
          'r20', 'rank_pct', 'rps', 'rps_shadow',
-         'rev20', 'vol_shrink', 'rev20_shadow', 'decision_note', 'created_at')
+         'rev20', 'vol_shrink', 'rev20_shadow', 'anti_drop_pct', 'anti_drop',
+         'decision_note', 'created_at')
 
 _BC = ('snap_date', 'batch', 'generated_at', 'cycle', 'cycle_score',
        'limit_up', 'limit_down', 'zhaban', 'promotion_rate', 'market_change',
@@ -208,6 +212,9 @@ def _row(s: Dict, date_key: str, batch: str, rank: int, stage: str,
         s.get('primary_tag'), _f(pool.get('r20')), _f(pool.get('rank_pct')),
         _f(lab.get('rps')), _j(lab.get('rps_shadow')),
         _f(lab.get('rev20')), _f(lab.get('vol_shrink')), _j(lab.get('rev20_shadow')),
+        # 抗跌因子影子（2026-12-22 修落库）：此前 _row 没映射 antiDrop/antiDropPct，
+        # 模块从 11-07 起算了 1 个多月却被整包丢掉，快照里一个字节都没有。
+        _f(lab.get('antiDropPct')), _j(lab.get('antiDrop')),
         '；'.join(_parts) or None, now_txt,
     )
 
