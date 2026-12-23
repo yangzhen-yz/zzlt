@@ -81,6 +81,8 @@ def _migrate_sim_fk(cursor):
                 proposed_qty INTEGER,
                 filled_price REAL,
                 filled_qty INTEGER,
+                cost_price REAL,
+                realized_pnl REAL,
                 source TEXT,
                 reason TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
@@ -90,6 +92,19 @@ def _migrate_sim_fk(cursor):
                 FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE)''')
     except Exception as e:
         print(f'[数据库] sim 表外键迁移跳过: {e}')
+
+
+def _migrate_sim_order_cols(cursor):
+    """sim_orders 补成本价/已实现盈亏列（2026-12-22 审计日志「盈亏金额」）。"""
+    try:
+        cols = {r[1] for r in cursor.execute('PRAGMA table_info(sim_orders)').fetchall()}
+        if not cols:
+            return
+        for name in ('cost_price', 'realized_pnl'):
+            if name not in cols:
+                cursor.execute(f'ALTER TABLE sim_orders ADD COLUMN {name} REAL')
+    except Exception as e:
+        print(f'[数据库] sim_orders 盈亏列迁移跳过: {e}')
 
 
 def _finish_ts_migration(cursor):
@@ -970,6 +985,8 @@ def init_db():
                 proposed_qty INTEGER,
                 filled_price REAL,
                 filled_qty INTEGER,
+                cost_price REAL,
+                realized_pnl REAL,
                 source TEXT,
                 reason TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
@@ -977,10 +994,21 @@ def init_db():
                 created_at DATETIME DEFAULT (datetime('now', '+8 hours')),
                 filled_at DATETIME,
                 FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE)''')
+        # 用户级 UI 偏好（2026-12-23）：回测页「按行情调仓/区间买入」等查看开关按账号存服务端，
+        # 不再只靠浏览器 localStorage（换地址/清缓存/换浏览器就丢）。重启时自动建表，无需额外迁移。
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS ui_prefs (
+                user_id INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                updated_at DATETIME DEFAULT (datetime('now', '+8 hours')),
+                PRIMARY KEY (user_id, key),
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE)''')
         # 迁移：若已存在的 sim 表缺少 FK（早期版本），重建（当前无真实数据，安全）
         _migrate_sim_fk(cursor)
 
         _migrate_sim_fk(cursor)
+        _migrate_sim_order_cols(cursor)
 
         _finish_ts_migration(cursor)
         conn.commit()
