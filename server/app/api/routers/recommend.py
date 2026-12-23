@@ -141,7 +141,8 @@ async def get_recommend_sim_trades_api(months: int = 3, capital: float = 100000,
                                        gap: float = 5.0, lots: bool = True,
                                        mode: str = 'open', limit: int = 2000,
                                        regime: bool = False, strict: bool = False,
-                                       window: str = '', rule: str = 'first'):
+                                       window: str = '', rule: str = 'first',
+                                       with_open: bool = True):
     """回测曲线的逐笔成交明细（2026-12-04，用户"只有曲线没有买卖记录，无法信服"）。
 
     与 `/api/recommend-sim` 共用 `services/pick/rec_sim.py` 的 `plan()/run()`，
@@ -151,6 +152,12 @@ async def get_recommend_sim_trades_api(months: int = 3, capital: float = 100000,
     `mode` 只收 `open`/`close`；`limit` 夹在 1~5000，超出截断并由 `truncated` 标记。
     `window` 与曲线接口同义（`'14:30-14:57'` 切区间口径），明细的 note 里会写清
     "区间首根 14:35 成交"这种成交时刻，方便逐笔核对到底买在哪一根。
+
+    `with_open`（2026-12-22，用户「买入是买入，卖出时卖出，不必非得成对出现」）：
+    默认开着。盘中把当日日K（用实时行情合成）与当日 5 分钟线（区间口径用）喂给同一个
+    `plan()`，于是**当天买进去的票立刻出现在明细里**（卖出日/卖价留空、标「持仓中·卖出待定」），
+    等次日K入库后同一笔自然补成完整的一行。头条数字（笔成交/期末/合计/已实现/胜率/回撤）
+    仍只统计已平仓，**与曲线逐分相等**；持仓中的钱单独一行说明，不混进已实现。
     """
     from services.pick import rec_sim
     if mode not in ('open', 'close'):
@@ -159,15 +166,45 @@ async def get_recommend_sim_trades_api(months: int = 3, capital: float = 100000,
         raise HTTPException(status_code=400, detail="months 需在 1~60 之间")
     _limit = max(1, min(int(limit), 5000))
     win = rec_sim.parse_window(window)
+    live_bars, live_mins = {}, {}
+    if with_open:
+        try:
+            from services.pick import rec_sim_live
+            live_bars, live_mins = await rec_sim_live.intraday_buy_inputs(
+                need_minutes=bool(win))
+        except Exception as error:      # 行情/分钟线取不到就退回旧行为，不让整页 500
+            live_bars, live_mins = {}, {}
+            print(f'[成交明细] 盘中买入输入获取失败，退回「无当日K线」口径: {type(error).__name__}: {error}')
     try:
         data = await asyncio.to_thread(
             rec_sim.trades_detail, months=months, capital=capital, mode=mode,
             auction_max_gap=gap, whole_lots=lots, limit=_limit, regime=bool(regime),
-            strict_seal=bool(strict), entry_window=win, entry_rule=rule)
+            strict_seal=bool(strict), entry_window=win, entry_rule=rule,
+            include_open=bool(with_open), live_bars=live_bars, live_mins=live_mins)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
     except Exception as error:
         raise HTTPException(status_code=500, detail=f"成交明细计算失败: {str(error)}")
+    return {'success': True, 'data': data}
+
+
+@router.get("/api/recommend-sim-live", tags=["推荐记录"])
+async def get_recommend_sim_live_api(mode: str = 'open', strict: bool = False):
+    """回测页「今日盘中（实时）」板（2026-12-21，用户「当天盘中看不到操作，可信度差点」）。
+
+    只读预览，不改回测口径、不写表、不进 SWR 缓存：当日主表推荐 + 实时行情给出
+    「现在推了谁、买不买得到」，上一推荐日的主表推荐 + 实时今开/现价给出「今天卖得怎样」，
+    并回传当日 `recommendation_batches` 每批留痕（生成时间 + 票），证明不是收盘后才挑的。
+    收盘后（16:20 监控点 / 18:15 日K同步）仍以 `/api/recommend-sim` 与
+    `/api/recommend-sim-trades` 的正式数字为准。
+    """
+    from services.pick import rec_sim_live
+    if mode not in ('open', 'close'):
+        raise HTTPException(status_code=400, detail="mode 只能是 open 或 close")
+    try:
+        data = await rec_sim_live.live_board(mode=mode, strict_seal=bool(strict))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=f"盘中实时板计算失败: {str(error)}")
     return {'success': True, 'data': data}
 
 

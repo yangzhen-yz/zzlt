@@ -76,6 +76,97 @@ def _setting(key: str, default):
     return default
 
 
+def _shape_stats(rows: List[Dict]) -> Dict:
+    """当前窗口内按当日形态分档的实测（纯统计，出问题也只是少一块展示）。"""
+    try:
+        from services.pick import seal_shape
+        return seal_shape.aggregate_by_shape(rows)
+    except Exception as e:
+        print(f'[形态统计] 本窗口分档失败: {type(e).__name__}: {e}')
+        return {'shapes': {}, 'total': {}, 'error': f'{type(e).__name__}: {e}'}
+
+
+def _shape_history() -> Dict:
+    """历史实测的形态分层（常量，带口径与 asOf）。"""
+    try:
+        from services.pick import seal_shape
+        return seal_shape.history_table()
+    except Exception as e:
+        print(f'[形态统计] 历史表读取失败: {type(e).__name__}: {e}')
+        return {}
+
+
+def _shape_forward() -> Dict:
+    """前向对照（读影子表）；样本不够就明说"未裁决"。"""
+    try:
+        from services.pick import seal_shape
+        return seal_shape.forward_stats()
+    except Exception as e:
+        print(f'[形态统计] 前向对照读取失败: {type(e).__name__}: {e}')
+        return {}
+
+
+# ── 当日形态（2026-12-22）────────────────────────────────────────────────
+# 调研结论（本机回放，2025-11-01~2026-12-22，主表推荐 316 笔 / 126 个交易日，
+# **引擎口径**＝尾盘买→次日开盘卖、扣双边费 0.152%、一字板剔除、一字跌停顺延；
+# 与 `services/pick/seal_shape.py::HISTORY` 同一份数，t 为每笔 t）：
+#   收盘封死 n=159 胜率 66.7% 均值 +2.086% t=+5.31
+#   触板未封住（炸板）n=28 胜率 14.3% 均值 −4.022% t=−4.50
+#   未触板 n=129 胜率 33.3% 均值 −1.127% t=−3.95
+#   全体 n=316 胜率 48.4% 均值 +0.233% t=+0.87
+# 形态的区分度远大于评分（评分 ≥70 档 t=0.01，基本无区分度）。
+# 这里只做**判定**，不改任何判据、不改下单；数字由 `services/pick/seal_shape.py` 统计。
+SHAPE_SEALED = '收盘封死'
+SHAPE_ZHABAN = '触板未封住'
+SHAPE_NONE = '未触板'
+SHAPE_YIZI = '一字买不到'
+# 盘中（15:00 前）用实时快照算出的形态还没定盘，不许冒充收盘形态（2026-12-23 修正：
+# 原先只有 live_board 会改这两个标签，trades_detail 的持仓中行直接写「收盘封死」）。
+SHAPE_INTRADAY_SEALED = '盘中封板'
+SHAPE_INTRADAY_ZHABAN = '盘中触板'
+
+
+def intraday_shape_label(shape: Optional[str], now_hm: Optional[str] = None) -> Optional[str]:
+    """15:00 前把封死/炸板标成「盘中封板 / 盘中触板」；15:00 后原样返回（形态已定）。"""
+    if not shape:
+        return shape
+    if now_hm is None:
+        now_hm = datetime.now().strftime('%H:%M')
+    if now_hm < '15:00':
+        if shape == SHAPE_SEALED:
+            return SHAPE_INTRADAY_SEALED
+        if shape == SHAPE_ZHABAN:
+            return SHAPE_INTRADAY_ZHABAN
+    return shape
+
+
+def limit_price_of(prev_close: float, code: str) -> float:
+    """当日涨停价（前收 ×(1+板幅)，交易所口径四舍五入到分）；缺前收返回 0。"""
+    return _limit_prices(prev_close, _limit_pct(code))[0]
+
+
+def classify_shape(high: float, low: float, close: float, prev_close: float,
+                   code: str) -> str:
+    """当日形态（纯函数，自测直接打这里）。
+
+    · 一字买不到 —— 最低价就贴着涨停价（当天根本没打开过），谁也买不到；
+    · 收盘封死 —— 收盘仍钉在涨停价（炸过板、尾盘封回去的那种是能排到的）；
+    · 触板未封住 —— 盘中摸到过涨停价但收盘没封住（炸板）；
+    · 未触板 —— 当天压根没摸到涨停价。
+    """
+    lim = limit_price_of(prev_close, code)
+    if not lim or lim <= 0:
+        return SHAPE_NONE
+    eps = REC_SIM_BOARD_EPS
+    if low and low >= lim - eps:
+        return SHAPE_YIZI
+    if high and high >= lim - eps:
+        if abs(high - close) < 1e-6 and close >= lim - eps:
+            return SHAPE_SEALED
+        return SHAPE_ZHABAN
+    return SHAPE_NONE
+
+
 def _limit_prices(prev_close: float, lim_pct: float) -> Tuple[float, float]:
     """按前收盘算出当日涨停价/跌停价（交易所口径：四舍五入到 0.01）。
 
@@ -214,7 +305,9 @@ def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str =
          strict_seal: bool = False,
          mins: Optional[Dict[Tuple[str, str], Dict[str, tuple]]] = None,
          entry_window: Optional[Tuple[str, str]] = None,
-         entry_rule: str = 'first') -> Tuple[List[Dict], List[Tuple[Dict, str]]]:
+         entry_rule: str = 'first',
+         live_bars: Optional[Dict[str, Dict]] = None,
+         allow_open: bool = False) -> Tuple[List[Dict], List[Tuple[Dict, str]]]:
     """把每条推荐翻译成"哪天买、哪天卖、什么价"，先不谈钱 —— 资金循环交给 run()。
 
     mode: 'open' 次日开盘卖 / 'close' 次日尾盘（收盘）卖
@@ -228,24 +321,47 @@ def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str =
         关：用旧口径（收盘==当日最高价 且 涨幅≥97%限额 视为封死）。
       · `rec_sim_defer_limit_down` 开：真一字跌停卖不掉就顺延到下一根K线，
         **open 和 close 两种卖法都判**（旧口径只判 open）。
+
+    `live_bars` / `allow_open`（2026-12-22，用户「买入是买入，卖出时卖出，不必成对出现」）：
+      · `live_bars` = {代码: {date, open, high, low, close, prevClose}} —— **盘中**用实时行情
+        合成的当日日K（当日日K要等 18:15~20:15 同步才入库，白天没有）。只在该推荐日
+        本地确实没有日K时才顶上，日期对不上就当没有，绝不覆盖历史日K。
+      · `allow_open` —— 次日K还没到（卖出日定不下来）时，先记一笔**持仓中**（exit_price=None）
+        而不是直接剔除：买入已经发生，卖出没发生就不该假装这笔不存在。
+        **只允许发生在窗口最后一天**：中间某只票停牌/缺次日K 若被当成持仓中，会占用那天现金、
+        改掉后面几天的分仓股数，明细就会和曲线分叉（这个仓绝对不能开）。
     """
     v2 = bool(_setting('rec_sim_board_price_v2', REC_SIM_BOARD_PRICE_V2))
     defer = bool(_setting('rec_sim_defer_limit_down', REC_SIM_DEFER_LIMIT_DOWN))
+    live_bars = live_bars or {}
     by_date = defaultdict(list)
     for r in recs:
         by_date[r['rec_date']].append(r)
     orders, skipped = [], []
+    last_rec_date = max(by_date) if by_date else ''
     for d in sorted(by_date):
         for r in by_date[d]:
             code = (r['symbol'] or '')[2:]
             series = bars.get(code) or []
             idx = next((i for i, b in enumerate(series) if b[0] == d), None)
+            live = live_bars.get(code)
+            is_live = False
+            if idx is None and live and live.get('date') == d:
+                # 盘中：当日日K还没入库（要等 18:15~20:15 同步），用实时行情合成一根。
+                # open/high/low/close 都是**当日真实价**，prevClose 也是真实昨收 —— 这样涨停价、
+                # 封板判定、记录价区间判断与 rec_sim_live 是同一口径，不会两处判出不同结论。
+                series = list(series) + [(d, float(live.get('open') or 0),
+                                          float(live.get('high') or 0), float(live.get('low') or 0),
+                                          float(live.get('close') or 0))]
+                idx = len(series) - 1
+                is_live = True
             if idx is None:
                 skipped.append((r, '无当日K线'))
                 continue
             buy_date = d
             _day, o, h, l, c = series[idx]
-            prev_c = series[idx - 1][4] if idx > 0 else None
+            prev_c = (float(live.get('prevClose') or 0) if is_live
+                      else (series[idx - 1][4] if idx > 0 else None))
             chg = (c / prev_c - 1) * 100 if prev_c else 0.0
             lim = _limit_pct(code)
             rp = r['price'] or 0
@@ -332,6 +448,22 @@ def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str =
                     price = px
                     entry_note = '%s %s 成交' % (how, _hhmm(cand[0][0]))
             if idx + 1 >= len(series):
+                if allow_open and d == last_rec_date:
+                    # 买入已经发生、卖出还没定（次日K未入库 / 当天还在盘中）：
+                    # 先记一笔「持仓中」，卖出价留空；等次日K入库，同一笔自然变成完整一笔。
+                    # 只允许窗口最后一天（见上面 allow_open 的说明：中间那天占用现金会改分仓）。
+                    # 价格必须是正数：零价单进 run() 会除零（2026-12-23 修，原先这里没校验）。
+                    if price <= 0:
+                        skipped.append((r, '价格数据为 0（停牌/缺数据）'))
+                        continue
+                    orders.append({'rec_date': d, 'buy_date': buy_date, 'sell_date': '',
+                                   'entry_price': price, 'exit_price': None, 'r': r,
+                                   'symbol': r['symbol'], 'name': r['name'], 'score': r['score'],
+                                   'open_pos': True,
+                                   'note': '；'.join([x for x in (
+                                       (entry_note or sealed_note),
+                                       '买入已发生·卖出待定（次日K未入库）') if x])})
+                    continue
                 skipped.append((r, '次日无K线(未成交/停牌)'))
                 continue
             sell_i = idx + 1
@@ -381,7 +513,8 @@ def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str =
 
 def run(orders: List[Dict], capital: float, whole_lots: bool = True,
         sizing: Optional[bool] = None, sizing_opts: Optional[Dict] = None,
-        regime_map: Optional[Dict[str, Dict]] = None) -> Dict:
+        regime_map: Optional[Dict[str, Dict]] = None,
+        keep_open: bool = False) -> Dict:
     """按交易日推进：先结算当天到期的卖出，再用**当时可用**的现金买当天的单。
 
     这一步不能省：竞价口径一笔占两天，若把每笔当成"当天买当天回款"来复利，
@@ -416,7 +549,8 @@ def run(orders: List[Dict], capital: float, whole_lots: bool = True,
     buy_days = defaultdict(list)
     for o in orders:
         buy_days[o['buy_date']].append(o)
-    days = sorted({o['buy_date'] for o in orders} | {o['sell_date'] for o in orders})
+    # 持仓中的单 sell_date 为空串（卖出待定），不能混进交易日集合，否则会造出一个假日期
+    days = sorted({o['buy_date'] for o in orders} | {o['sell_date'] for o in orders if o.get('sell_date')})
     cash, open_pos, trades, unsold = capital, [], [], []
     peak, mdd = capital, 0.0
     nav: List[Dict] = []
@@ -492,14 +626,20 @@ def run(orders: List[Dict], capital: float, whole_lots: bool = True,
                 if shares <= 0:
                     unsold.append((o['r'], '现金不足一手'))
                     continue
-                proceeds = shares * o['exit_price'] - _fee_sell(shares * o['exit_price'])
+                is_open = o.get('exit_price') is None
+                if is_open:
+                    # 卖出还没定：只记买入（成本已付、钱已占用），没有回款、没有收益率
+                    proceeds, ret = None, None
+                else:
+                    proceeds = shares * o['exit_price'] - _fee_sell(shares * o['exit_price'])
+                    ret = (proceeds / cost - 1) * 100
                 cash -= cost
                 committed += cost
                 if equity > 0:
                     # 两种模式都统计：关掉 sizing 时这就是"现状单笔最大占净值比"的实测证据
                     stats['max_ratio'] = max(stats['max_ratio'], cost / equity)
                 open_pos.append({**o, 'shares': shares, 'cost': cost, 'proceeds': proceeds,
-                                 'ret': (proceeds / cost - 1) * 100})
+                                 'ret': ret})
         invested = sum(p['cost'] for p in open_pos)
         _eq = cash + invested
         nav.append({'date': day, 'nav': round(_eq, 2),
@@ -508,14 +648,23 @@ def run(orders: List[Dict], capital: float, whole_lots: bool = True,
         peak = max(peak, cash + invested)
         mdd = max(mdd, (peak - (cash + invested)) / peak * 100)
     for p in open_pos:                       # 日历尽头还没卖出的（最后一天之后无K线），按口径价收尾
+        if p.get('exit_price') is None:
+            continue                              # 持仓中：卖出待定，不进已实现、不进期末
         cash += p['proceeds']
         trades.append(p)
         nav.append({'date': p['sell_date'], 'nav': round(cash, 2), 'positions': 0,
                     'cash': round(cash, 2)})
     for p in trades:
         p.pop('r', None)
+    open_positions = [p for p in open_pos if p.get('exit_price') is None]
+    open_cost_raw = sum(p['cost'] for p in open_positions)
     return {'end': round(cash, 2), 'trades': trades, 'unsold': unsold,
-            'mdd': round(mdd, 2), 'nav': nav, 'sizing': stats}
+            'mdd': round(mdd, 2), 'nav': nav, 'sizing': stats,
+            'open_positions': open_positions,
+            'open_cost': round(open_cost_raw, 2),
+            # 已平仓口径的期末：把持仓中占用的那份钱加回来再舍一次（不能拿两个
+            # 各自舍过的数相加 —— 那样会差 1 分，与曲线的期末就对不上了）
+            'end_closed_basis': round(cash + open_cost_raw, 2)}
 
 
 def _curve_stats(entry: str, mode: str, recs, bars, capital: float,
@@ -666,7 +815,11 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
                   whole_lots: bool = True, limit: int = 2000,
                   regime: bool = False, strict_seal: bool = False,
                   entry_window: Optional[Tuple[str, str]] = None,
-                  entry_rule: str = 'first') -> Dict:
+                  entry_rule: str = 'first',
+                  include_open: bool = True,
+                  live_bars: Optional[Dict[str, Dict]] = None,
+                  live_mins: Optional[Dict[Tuple[str, str], Dict[str, tuple]]] = None,
+                  now_hm: Optional[str] = None) -> Dict:
     """逐笔成交明细（2026-12-04）：把曲线上的每笔买卖摊开成可核对的流水。
 
     为什么单开一个接口：`simulate()` 的结果进 SWR 缓存、两条口径一次算完，把上百笔
@@ -690,15 +843,47 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
     days = sorted({r['rec_date'] for r in recs})
     last_bar = max((b[-1][0] for b in bars.values() if b), default='')
     mins = load_minute({(r['symbol'] or '')[2:] for r in recs}, since) if entry_window else None
+    if entry_window and live_mins:
+        # 盘中：当日 5 分钟线还没进库（库里要等收盘后才有），用实时拉的那份顶上
+        for (code, day), _bars in live_mins.items():
+            if not mins:
+                mins = defaultdict(dict)
+            mins[(code, day)].update(_bars)
     orders, skipped = plan(recs, bars, mode, entry='tailclose',
                            auction_max_gap=auction_max_gap, strict_seal=strict_seal,
-                           mins=mins, entry_window=entry_window, entry_rule=entry_rule)
+                           mins=mins, entry_window=entry_window, entry_rule=entry_rule,
+                           live_bars=live_bars, allow_open=include_open)
     regime_map = None
     if regime:
         from services.pick import market_regime
         regime_map = market_regime.series(since)
-    res = run(orders, capital, whole_lots=whole_lots, regime_map=regime_map)
+    res = run(orders, capital, whole_lots=whole_lots, regime_map=regime_map,
+              keep_open=include_open)
     trades = res['trades']
+
+    def _shape_of(item) -> Optional[str]:
+        """这一笔的**当日形态**（收盘封死 / 触板未封住 / 未触板 / 一字买不到）。
+
+        盘中那笔（当日日K还没入库）用实时行情合成的那根算，判据与回测同一把尺子。
+        15:00 前实时快照还没定盘 → 标「盘中封板 / 盘中触板」（与 live_board 同一口径）；
+        15:00 后才用收盘形态。拿不到就返回 None（不编形态）。
+        """
+        code = (item.get('symbol') or '')[2:]
+        buy_date = item.get('buy_date') or item.get('rec_date')
+        live = (live_bars or {}).get(code)
+        if live and live.get('date') == buy_date:
+            return intraday_shape_label(
+                classify_shape(float(live.get('high') or 0), float(live.get('low') or 0),
+                               float(live.get('close') or 0),
+                               float(live.get('prevClose') or 0), code),
+                now_hm)
+        series = bars.get(code) or []
+        idx = next((i for i, b in enumerate(series) if b[0] == buy_date), None)
+        if idx is None:
+            return None
+        b = series[idx]
+        prev = series[idx - 1][4] if idx > 0 else 0.0
+        return classify_shape(b[2], b[3], b[4], prev, code)
 
     rows = []
     # 逐笔盈亏先按**未舍入**的原始值累加，最后统一 round：若先把每笔 pnl 舍到分再加总，
@@ -724,8 +909,31 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
             'regimeMult': ((regime_map or {}).get(t['buy_date']) or {}).get('mult'),
             'pnl': pnl, 'ret': round(t['ret'], 2),
             'note': t.get('note') or '',
+            'shape': _shape_of(t),          # 当日形态（2026-12-22）：形态级胜率实测见 seal_shape
         })
     rows.sort(key=lambda r: (r['buyDate'], r['symbol']))
+
+    # 持仓中（2026-12-22，用户「买入是买入，卖出时卖出，不必非得成对出现」）：
+    # 买入已经发生、卖出还没定的那几笔 —— 盘中实时（当日日K/分钟线都还没入库）或次日K未入库。
+    # 单独一组，**不进**「笔成交/期末/已实现/胜率/回撤」这些头条数字：头条必须与曲线逐分相等，
+    # 持仓占用的钱另起一行说明，不混进已实现。
+    open_cost = res.get('open_cost') or 0.0
+    # 已平仓口径的期末（＝曲线期末）：持仓中占用的钱加回来，但**只舍一次**，
+    # 否则「两个各自舍过的数相加」会差 1 分，页面与曲线就对不上了。
+    closed_end = res.get('end_closed_basis') if include_open else res['end']
+    open_rows = []
+    for _p in (res.get('open_positions') or []):
+        open_rows.append({
+            'symbol': _p.get('symbol'), 'name': _p.get('name'), 'score': _p.get('score'),
+            'recDate': _p.get('rec_date'), 'buyDate': _p.get('buy_date'), 'sellDate': '',
+            'buyPrice': _p.get('entry_price'), 'sellPrice': None,
+            'shares': _p.get('shares'), 'cost': _p.get('cost'), 'proceeds': None,
+            'pnl': None, 'ret': None, 'open': True,
+            'statusText': '持仓中·卖出待定',
+            'shape': _shape_of(_p),         # 当日形态：今天买进去的那只属于哪一档
+            'note': _p.get('note') or '',
+        })
+    open_rows.sort(key=lambda r: (r['buyDate'] or '', r['symbol'] or ''))
 
     # 被剔除的票：`plan()` 的 skipped 是 (推荐行, 原因)，`run()` 的 unsold 是 (推荐行, 原因)
     # （现金不足一手、总敞口已满这类只有撮合阶段才知道），两边都要列。
@@ -757,15 +965,23 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
         'summary': {
             'trades': total,
             'skipped': len(skipped_rows),
-            'end': round(res['end'], 2),
-            'retPct': round((res['end'] / capital - 1) * 100, 2),
+            'end': round(closed_end, 2),
+            'retPct': round((closed_end / capital - 1) * 100, 2),
             'mdd': res['mdd'],
             'winRate': round(sum(1 for v in rets if v > 0) / total * 100, 1) if total else None,
             'avgEqual': round(sum(rets) / total, 2) if total else None,
             'avgWeighted': round(sum(r['pnl'] for r in rows) / cost_sum * 100, 2) if cost_sum else None,
             'pnlTotal': round(raw_pnl, 2),
+            'openCount': len(open_rows),
+            'openCost': open_cost,
         },
         'rows': rows[:limit],
+        'openRows': open_rows,
+        # 当日形态（2026-12-22）：把"这批票到底是哪种形态、哪种形态历史上更稳"
+        # 摆在明细旁边。形态统计只读、只描述，不改任何判据。
+        'shapeStats': _shape_stats(rows),
+        'shapeHistory': _shape_history(),
+        'shapeForward': _shape_forward(),
         'truncated': total > limit,
         'totalRows': total,
         'skipped': skipped_rows,
