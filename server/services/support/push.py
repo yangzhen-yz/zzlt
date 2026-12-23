@@ -693,6 +693,25 @@ def _already_pushed(date_str: str, symbol: str) -> bool:
         return False
 
 
+def _pushed_by_reseal(date_str: str) -> set:
+    """当日已被龙头「分歧转一致」通道推送过的代码（小写带前缀）——同票同日只推一条。
+
+    2026-12-19：两条通道独立运行，同一只票可能先被龙头通道推（breakout +4% 反包），
+    随后主推送扫描又满足条件再推一条。规则：谁先推谁占坑，后到的跳过。
+    """
+    try:
+        conn = get_db_conn()
+        try:
+            rows = conn.execute(
+                'SELECT symbol FROM leader_reseal_log WHERE push_date=? AND pushed=1',
+                (date_str,)).fetchall()
+        finally:
+            conn.close()
+        return {(r[0] or '').lower() for r in rows if r[0]}
+    except Exception:
+        return set()
+
+
 def _mark_pushed(date_str: str, symbol: str, score=None, channel: str = 'screener'):
     try:
         conn = get_db_conn(wait_for_lock=True)
@@ -733,15 +752,20 @@ def _fmt_markdown(stocks: list, title: str) -> str:
         if WECOM_PUSH_OVERPRICE_NOTE:
             # 2026-12-14 P0-2b：把"现价 vs 买入上限"写进推送——只补文案，**不拦任何一只**。
             # 口径与推荐卡同源（buySellPoints.buyTiming.overPct / buyHigh）；缺任一值就不写这行。
+            # 2026-12-22：用户要求把「买入区间」也显示出来（buyLow~buyHigh 与 buyHigh 同一次
+            # buy_range 计算），缺 buyLow 时退回旧文案，不编区间。
             _t = (s.get('buySellPoints') or {}).get('buyTiming') or {}
             _over = _num(_t.get('overPct'))
             _bh = _num(_t.get('buyHigh'))
+            _bl = _num(_t.get('buyLow'))
+            _range = (f'，买入区间 {_bl:g}~{_bh:g}' if (_bl and _bh and _bl < _bh) else '')
             if _over is not None and _bh:
                 if _over > 0:
-                    lines.append(f'   ⚠️ 现价已高于买入上限 {_bh:g}（超价 {_over:g}%）：'
-                                 f'按纪律只挂单等回落，不追现价')
+                    lines.append(f'   ⚠️ 现价已高于买入上限 {_bh:g}（{_range.lstrip("，") + "，" if _range else ""}'
+                                 f'超价 {_over:g}%）：按纪律只挂单等回落，不追现价')
                 else:
-                    lines.append(f'   ✅ 现价在买入区间内（买入上限 {_bh:g}）')
+                    lines.append(f'   ✅ 现价在买入区间内（{_range.lstrip("，") + "，" if _range else ""}'
+                                 f'买入上限 {_bh:g}）')
         if WECOM_PUSH_EXIT_NOTE:
             # 2026-11-11 方向 1：默认出口写进推送，不留给临场决定（与推荐卡 exitNote 同口径）。
             lines.append('   🚪 默认出口：次日 9:15-9:25 竞价挂卖、开盘即走，不默认拿到次日收盘')
@@ -781,8 +805,11 @@ async def push_candidates_task():
                   f'本轮只记不推')
             return
         hits = []
+        reseal_done = _pushed_by_reseal(today)
         for s in stocks:
             sym = s.get('symbol', '')
+            if sym.lower() in reseal_done:
+                continue          # 龙头「分歧转一致」通道今天已推过，同票不重复推
             if not _pass_filter(s):
                 continue
             if _already_pushed(today, sym):

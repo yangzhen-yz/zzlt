@@ -50,6 +50,7 @@ from app.config import (AUCTION_DIP_SHADOW_ENABLED, AUCTION_DIP_MORNING_TIME,
                         AUCTION_DIP_RETRY_TIME, AUCTION_DIP_EVENING_TIME)
 from app.config import PUSH_GATE_SHADOW_ENABLED, PUSH_GATE_SHADOW_EVENING_TIME
 from app.config import SEAL_CONFIRM_SHADOW_ENABLED, SEAL_CONFIRM_SHADOW_TIME
+from app.config import LEADER_RESEAL_FORWARD_ENABLED, LEADER_RESEAL_FORWARD_TIME
 # 龙头影子臂·前向成交回填（2026-12-03 接调度；此前脚本写好了却没人定期跑）
 # 2026-12-04：四项口径/开关已注册到配置页「运维 → 口径与开关」，cfg 常量只是默认值兜底
 from app.config import (DRAGON_SHADOW_BACKFILL_ENABLED, DRAGON_SHADOW_BACKFILL_TIME,
@@ -63,6 +64,9 @@ from app.config import (INTRADAY_DRAGON_ENABLED, INTRADAY_DRAGON_START,
                         INTRADAY_DRAGON_SHADOW)
 # 龙虎榜席位明细信息卡（2026-12-03，纯展示，不进评分/推荐/推送）
 from app.config import DRAGON_SEAT_ENABLED, DRAGON_SEAT_TIMES
+# 龙头「分歧转一致」推送通道（2026-12-19，独立于 60 秒主推送）
+from app.config import (LEADER_RESEAL_ENABLED, LEADER_RESEAL_START, LEADER_RESEAL_END,
+                        LEADER_RESEAL_INTERVAL_SEC, LEADER_RESEAL_DAILY_LIMIT)
 from services.support.quiet import swallow as _quiet_swallow
 
 
@@ -1272,6 +1276,21 @@ def run_scheduler(register_only: bool = False):
         except Exception as e:
             print(f'[定时任务 {datetime.now():%H:%M:%S}] 封板确认影子轮失败: {e}')
 
+    def job_leader_reseal_forward():
+        """龙头「分歧转一致」前向台账（2026-12-19）：20:56 把 leader_reseal_log 每条触发
+        按触发价买入 → T+1 开盘/收盘/最高/最低回填（含未推的 quota/cooldown/pushed_other），
+        幂等、缺行自愈。只写 leader_reseal_forward，不改推送/评分/门槛。"""
+        try:
+            from services.pick import leader_reseal_forward as _lrf
+            if not _lrf.enabled():
+                return
+            r = _lrf.run_daily()
+            if r.get('filled') or r.get('pending'):
+                print(f"[龙头前向] {r.get('day')} 回填 {r.get('filled', 0)} 条、"
+                      f"待补 {r.get('pending', 0)} 条（扫描 {r.get('scanned', 0)} 条）")
+        except Exception as e:
+            print(f'[定时任务 {datetime.now():%H:%M:%S}] 龙头前向台账轮失败: {e}')
+
     def job_dragon_shadow_backfill():
         """龙头影子臂·前向成交回填（2026-12-03 接调度）。
 
@@ -1936,6 +1955,12 @@ def run_scheduler(register_only: bool = False):
     # 排在龙头回填 20:50 之后，各写各的表不抢锁。
     schedule.every().day.at(SEAL_CONFIRM_SHADOW_TIME).do(_warp_trading_only(job_seal_confirm_shadow))
 
+    # 龙头「分歧转一致」前向台账（2026-12-19）：20:56 回填 T+1 收益（日K 20:15 之后、
+    # 封板确认 20:55 之后）。**不包 _warp_trading_only**——漏跑的日子周末自动补齐，
+    # 脚本幂等、重复跑不翻倍。只写 leader_reseal_forward，不改推送/评分/门槛。
+    if LEADER_RESEAL_FORWARD_ENABLED:
+        schedule.every().day.at(LEADER_RESEAL_FORWARD_TIME).do(job_leader_reseal_forward)
+
     # 龙头影子臂·前向成交回填（2026-12-03 接调度）：20:50 补"触发后下一根分钟 bar 成交
     # + T+1 开盘卖"九列。**不包 _warp_trading_only**——漏跑的日子要让它在周末自己补回来，
     # 脚本幂等、重复跑不翻倍。只写 dragon_shadow 旁路列，不改线上动作。
@@ -2116,6 +2141,9 @@ def run_scheduler(register_only: bool = False):
     print(f'[定时任务]   - {SEAL_CONFIRM_SHADOW_TIME}: 封板确认腿影子（当天推荐拆封死/炸板/未触板三态'
           f'+回补隔夜腿与缺口；只记录不改动作，'
           f'{"已启用" if SEAL_CONFIRM_SHADOW_ENABLED else "默认关"}）')
+    print(f'[定时任务]   - {LEADER_RESEAL_FORWARD_TIME}: 龙头「分歧转一致」前向台账'
+          f'（触发价→T+1开盘/收盘/最高/最低回填，含未推触发；只记录不改动作，'
+          f'{"已启用" if LEADER_RESEAL_FORWARD_ENABLED else "默认关"}）')
     print(f'[定时任务]   - {_backfill_time}: 龙头影子臂前向成交回填'
           f'（下一根分钟bar成交→T+1开盘卖，只补 fill_price IS NULL 的九列；'
           f'{"已启用" if _backfill_on else "默认关"}，'
@@ -2149,6 +2177,9 @@ def run_scheduler(register_only: bool = False):
     print(f'[定时任务]   - 盘中 {WECOM_PUSH_START}~{WECOM_PUSH_END} 每{WECOM_PUSH_INTERVAL_SEC}秒: '
           f'达标候选股实时推送企业微信（仅交易日；范围=用户池∪推荐池，日限 '
           f'{WECOM_PUSH_DAILY_LIMIT} 只）')
+    print(f'[定时任务]   - 盘中 {LEADER_RESEAL_START}~{LEADER_RESEAL_END} 每{LEADER_RESEAL_INTERVAL_SEC}秒: '
+          f'龙头「分歧转一致」推送（仅交易日；{"已启用" if LEADER_RESEAL_ENABLED else "默认关"}，'
+          f'日限 {LEADER_RESEAL_DAILY_LIMIT} 只；独立于 60 秒主推送）')
     print(f'[定时任务]   - 盘中 09:15~15:05 每180秒: 短线情绪温度计刷新（涨停池/炸板池/跌停池/宽度→周期+主线板块，仅交易日）')
     print(f'[定时任务]   - 盘中 09:40~15:05 每300秒: 动态热门板块链跟随（财联社板块榜→行动台前3链，仅交易日）')
     print(f'[定时任务]   - 15:12 / 15:47: 重建动态链 + 主题链成分当日OHLC落库（板块榜15:10之后，仅交易日）')
@@ -2197,6 +2228,8 @@ def run_scheduler(register_only: bool = False):
     _last_chain_ts = 0.0
     # 盘中龙头通道（2026-11-01）：独立于 60s 主推送，开盘后 09:31~10:15 用更密的节奏看形态
     _last_dragon_ts = 0.0
+    # 龙头「分歧转一致」推送（2026-12-19）：独立于 60s 主推送，每 30 秒盯龙头反包/弱转强
+    _last_reseal_ts = 0.0
     # 盘中写锁哨兵（2026-11-03）：每分钟探一次，独立 try 隔离，坏了不拖累推送与自愈
     _last_lock_sentinel_ts = 0.0
 
@@ -2231,6 +2264,19 @@ def run_scheduler(register_only: bool = False):
                         asyncio.run(push_candidates_task())
                     except Exception as push_err:
                         print(f'[定时任务 {_now:%H:%M:%S}] 选股推送异常: {push_err}')
+
+            # ---- 龙头「分歧转一致」推送（2026-12-19，用户要求：龙头反包/弱转强时第一时间推）----
+            # 与上面的 60 秒主推送完全分开：只看「近 N 日最高连板≥2」的龙头在分歧后
+            # 反包封板/反包突破的确认时刻，不占主推送池子与额度；单独 try 隔离。
+            if (LEADER_RESEAL_ENABLED and _today_is_trading()
+                    and LEADER_RESEAL_START <= _hm <= LEADER_RESEAL_END):
+                if time.time() - _last_reseal_ts >= LEADER_RESEAL_INTERVAL_SEC:
+                    _last_reseal_ts = time.time()
+                    try:
+                        from services.pick.leader_reseal import run_scan as _leader_reseal_scan
+                        asyncio.run(_leader_reseal_scan())
+                    except Exception as _reseal_err:
+                        print(f'[定时任务 {_now:%H:%M:%S}] 龙头分歧转一致扫描异常: {_reseal_err}')
 
             # ---- 盘中写锁哨兵（2026-11-03）----
             # 独立连接试 BEGIN IMMEDIATE，等超阈值仍拿不到写锁就推企微，并附上「主库距最后一次
