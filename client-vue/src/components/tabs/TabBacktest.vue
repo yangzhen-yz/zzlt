@@ -423,6 +423,13 @@
               持仓中 <b>{{ td.summary.openCount }}</b> 笔 · 成本 <b>{{ fmt(td.summary.openCost) }}</b>
               <i>（买入已发生，卖出待定，不计入已实现）</i>
             </span>
+            <!-- 2026-12-25：中间那天买入的票（买得进去，但次日的日K还没入库 → 卖出价定不下来）
+                 单独一组摆在持仓中下面；它们不占本回测资金、不进已实现，今晚日K入库后自动补成完整一笔。 -->
+            <span v-if="td.summary.pendingCount" class="bt-td-open">
+              待卖出 <b>{{ td.summary.pendingCount }}</b> 笔
+              <i>（次日日K未入库 → 连卖出价都定不下来；<b>不占本回测资金、不计入已实现</b>，
+                  今晚日K入库后自动补成完整一笔）</i>
+            </span>
           </div>
 
           <!-- 桌面端让表格铺满卡片宽度（原来 display:block 的 table 只按内容收缩，
@@ -447,16 +454,16 @@
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="r in tdRows" :key="r.buyDate + r.symbol" :class="{ 'bt-td-openrow': r.open }">
+                <tr v-for="r in tdRows" :key="r.buyDate + r.symbol" :class="{ 'bt-td-openrow': r.open, 'bt-td-pendrow': r.pending }">
                   <td class="bt-name">{{ (r.buyDate || '').slice(5) }}</td>
-                  <td class="bt-name">{{ r.open ? '待卖' : (r.sellDate || '').slice(5) }}</td>
+                  <td class="bt-name" :title="r.statusText || ''">{{ r.pending ? '待入库' : (r.open ? '待卖' : (r.sellDate || '').slice(5)) }}</td>
                   <td class="bt-name bt-code">{{ r.symbol }}</td>
                   <td class="bt-name">{{ r.name }}</td>
                   <td v-if="regime" class="bt-name">{{ r.regime || '—' }}</td>
                   <td>{{ r.buyPrice.toFixed(2) }}</td>
                   <td>{{ r.sellPrice == null ? '—' : r.sellPrice.toFixed(2) }}</td>
-                  <td>{{ r.shares }}</td>
-                  <td>{{ fmt(r.cost) }}</td>
+                  <td>{{ r.shares == null ? '—' : r.shares }}</td>
+                  <td>{{ r.cost == null ? '—' : fmt(r.cost) }}</td>
                   <td>{{ r.proceeds == null ? '—' : fmt(r.proceeds) }}</td>
                   <td :class="signCls(r.pnl)">{{ r.pnl == null ? '—' : signed(r.pnl) }}</td>
                   <td :class="signCls(r.ret)">{{ r.ret == null ? '—' : pct(r.ret) }}</td>
@@ -1038,14 +1045,20 @@
   // 卖出还没定：盘中实时、或次日K未入库）排在最上面（它们是最近发生的），
   // 已平仓的照旧倒序（最近在上）。持仓中的行不进「笔成交/已实现」那些头条数字。
   const tdOpenRows = computed(() => ((td.value && td.value.openRows) || []))
+  // 待卖出·次日日K未入库（2026-12-25）：中间那天买入的票 —— 买得进去，但次日的日K还没入库
+  //（当日日K 18:15~20:15 才同步），卖出价定不下来。排在持仓中下面、已平仓上面；
+  // 不进已实现、不占本回测资金（所以股数/成本是空的），今晚日K入库后自动补成完整一笔。
+  const tdPendingRows = computed(() => ((td.value && td.value.pendingRows) || []))
   const tdRows = computed(() => {
     const opens = ((td.value && td.value.openRows) || [])
+    const pending = ((td.value && td.value.pendingRows) || [])
     const closed = ((td.value && td.value.rows) || []).slice().reverse()
-    return [...opens, ...closed].slice(0, tdLimit.value)
+    return [...opens, ...pending, ...closed].slice(0, tdLimit.value)
   })
-  // 「再显示 50 笔」的分母：持仓中的也算一笔（它们就在最上面）
+  // 「再显示 50 笔」的分母：持仓中与待卖出的也算一笔（它们就在最上面）
   const tdTotalRows = computed(() =>
-    ((td.value && td.value.rows) || []).length + ((td.value && td.value.openRows) || []).length
+    ((td.value && td.value.rows) || []).length + ((td.value && td.value.openRows) || []).length +
+    ((td.value && td.value.pendingRows) || []).length
   )
   // 回退一步：tdLimit 只会是 15 + 50n（加载时重置为 15），所以减 50 一定回到
   // 上一次真正点过的档位，不会被 rows.length 截断成 49 这种奇怪的中间态。
@@ -1995,6 +2008,14 @@
   }
   .bt-td-t tbody tr.bt-td-openrow td {
     color: var(--text-secondary);
+  }
+  /* 待卖出·次日日K未入库（2026-12-25）：中间那天买入的票 —— 左侧浅色竖线，
+     与「持仓中」（实心 info 色）区分：它连卖出日都还没定下来 */
+  .bt-td-t tbody tr.bt-td-pendrow {
+    box-shadow: inset 3px 0 0 var(--text-tertiary);
+  }
+  .bt-td-t tbody tr.bt-td-pendrow td {
+    color: var(--text-tertiary);
   }
   .bt-td-open {
     color: var(--text-secondary);

@@ -15,6 +15,9 @@
   [3] **盘中同一口径**：用实时行情合成的当日日K，判出的"买不买得到/买价多少"必须与
       rec_sim_live 的封板判定一致（一字剔除、炸板回封可买、严格口径剔除）；
       区间买入口径（尾盘区间买入开关）也要能在盘中逐根 5 分钟线判成交。
+  [4] **中间那天买入的票也别整段消失**（2026-12-25，用户「这里感觉是不是少了一天，
+      昨天买入的是啥？只有今天买入的」）：次日的日K还没入库时，它进「待卖出」组
+      （只展示、不占资金、不进已实现、不算"没买进去"）；停牌/长期无数据的票仍按剔除处理。
 
 只用合成数据 + 只读本地库，不联网、不写任何业务表。
 """
@@ -229,6 +232,64 @@ ck(bool(map_f) and all(map_i.get(s) == rec_sim.intraday_shape_label(sh, '10:00')
    f"明细持仓中行 10:00 用盘中标签：{map_i}")
 ck(any(sh in (rec_sim.SHAPE_SEALED, rec_sim.SHAPE_ZHABAN) for sh in map_f.values()),
    f"样本里确有封板/炸板行（能验证盘中改标）：{map_f}")
+
+print('[9] 中间那天买入的票：次日日K未入库 → 单列「待卖出」一组（只展示，不占资金）')
+# 合成场景（2026-12-25）：12-02 买入、次日的日K没入库；12-03 还有推荐（→ 12-02 不是最后一个推荐日）。
+b_pend = {'600001': [('2026-12-01', 10.00, 10.50, 9.80, 10.20),
+                      ('2026-12-02', 10.30, 10.60, 10.10, 10.40)],
+          '600002': [('2026-12-01', 10.00, 10.50, 9.80, 10.20),
+                     ('2026-12-02', 10.30, 10.60, 10.10, 10.40)]}
+r_pend = {'rec_date': '2026-12-02', 'symbol': 'sh600001', 'name': '中间天买入',
+          'price': 10.40, 'score': 60.0}
+r_next = {'rec_date': '2026-12-03', 'symbol': 'sh600002', 'name': '最后一天买入',
+          'price': 10.55, 'score': 60.0}
+pend_out = []
+o_p, s_p = rec_sim.plan([r_pend, r_next], b_pend, 'open', allow_open=True,
+                                pending_out=pend_out)
+ck(len(pend_out) == 1 and pend_out[0].get('symbol') == 'sh600001',
+   f"中间天买入的票进 pending：{[p.get('symbol') for p in pend_out]}")
+ck(len(o_p) == 0, 'pending 的票不进 orders（不占资金 → 不改后面几天的分仓）')
+ck(not any(r.get('symbol') == 'sh600001' for r, _w in s_p),
+   'pending 的票不再算「被剔除」（它买进去了，只是卖价定不下来）')
+o_p2, s_p2 = rec_sim.plan([r_pend, r_next], b_pend, 'open', allow_open=True)
+ck(len(o_p2) == 0 and any('次日无K线' in w and r.get('symbol') == 'sh600001'
+                          for r, w in s_p2),
+   '不传 pending_out 时行为与从前逐字相同（仍按「次日无K线」剔除）')
+
+# 真库端到端（只读）：pending 必须在、字段合规、且**不动头条数字**
+det_p = rec_sim.trades_detail(months=3, capital=100000.0, mode='open')
+det_p_off = rec_sim.trades_detail(months=3, capital=100000.0, mode='open', include_open=False)
+pend = det_p.get('pendingRows') or []
+ck(det_p['summary'].get('pendingCount') == len(pend),
+   f"summary.pendingCount 与 pendingRows 长度一致：{det_p['summary'].get('pendingCount')}")
+ck(not (det_p_off.get('pendingRows') or []) and det_p_off['summary'].get('pendingCount') == 0,
+   '关掉「持仓中」后 pending 组为空（与从前逐字一致）')
+ck(det_p['summary'].get('trades') == det_p_off['summary'].get('trades')
+   and det_p['summary'].get('end') == det_p_off['summary'].get('end')
+   and det_p['summary'].get('pnlTotal') == det_p_off['summary'].get('pnlTotal')
+   and det_p['summary'].get('winRate') == det_p_off['summary'].get('winRate'),
+   f"pending 不动头条数字：{det_p['summary'].get('trades')} 笔 / 期末 {det_p['summary'].get('end')} / "
+   f"已实现 {det_p['summary'].get('pnlTotal')} 与关掉时逐分相同")
+if pend:
+    ck(all(p.get('shares') is None and p.get('cost') is None and p.get('pnl') is None
+           and p.get('ret') is None and p.get('sellPrice') is None for p in pend),
+       'pending 的股数/成本/卖价/盈亏/收益率一律留空（没发生的事不编数）')
+    ck(all(p.get('statusText') for p in pend), 'pending 每条都有状态文案')
+    ck(all(p.get('shape') for p in pend), 'pending 每条都带当日形态')
+    ck(not any((r.get('symbol'), r.get('buyDate')) in
+               {(p.get('symbol'), p.get('buyDate')) for p in pend}
+               for r in (det_p.get('rows') or [])),
+       'pending 的票不在已平仓明细里（同一笔不重复出现）')
+    ck(not any(s.get('symbol') in {p.get('symbol') for p in pend}
+               for s in (det_p.get('skipped') or [])),
+       'pending 的票不再出现在「被剔除」里')
+    ck(not any(p.get('symbol') == 'sz301132' for p in pend),
+       '停牌/长期无数据的票（满坤科技 10-15）不进「待卖出」')
+    print(f'  [·] 真库样本 {len(pend)} 笔：' +
+          '、'.join(f"{p.get('symbol')} {p.get('buyDate')} {p.get('shape')}" for p in pend))
+else:
+    print('  [·] 本机当前没有「次日日K未入库」的真样本（当日日K已入库）→ 真库端到端断言本轮不适用，'
+          '逻辑由上面的合成用例守住')
 
 print()
 print('=' * 62)

@@ -307,7 +307,8 @@ def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str =
          entry_window: Optional[Tuple[str, str]] = None,
          entry_rule: str = 'first',
          live_bars: Optional[Dict[str, Dict]] = None,
-         allow_open: bool = False) -> Tuple[List[Dict], List[Tuple[Dict, str]]]:
+         allow_open: bool = False,
+         pending_out: Optional[List[Dict]] = None) -> Tuple[List[Dict], List[Tuple[Dict, str]]]:
     """把每条推荐翻译成"哪天买、哪天卖、什么价"，先不谈钱 —— 资金循环交给 run()。
 
     mode: 'open' 次日开盘卖 / 'close' 次日尾盘（收盘）卖
@@ -330,6 +331,12 @@ def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str =
         而不是直接剔除：买入已经发生，卖出没发生就不该假装这笔不存在。
         **只允许发生在窗口最后一天**：中间某只票停牌/缺次日K 若被当成持仓中，会占用那天现金、
         改掉后面几天的分仓股数，明细就会和曲线分叉（这个仓绝对不能开）。
+      · `pending_out` —— 2026-12-25（用户「这里感觉是不是少了一天，昨天买入的是啥」）：
+        **中间那天**买入、买得进去、但**次日的日K还没入库**（当日日K 18:15~20:15 才同步）→
+        卖出价定不下来。收进 `pending_out` **只做展示**：不进 orders（不占资金）、不进 skipped、
+        不进已实现，明细与曲线仍逐分相等；等次日日K入库，它自动变成完整一笔。
+        判据「该买入日 == 全库最后一天」：全库已有更晚的K时，这只票是自己缺下一根
+        （停牌/长期无数据），仍按剔除处理 —— 别把停牌当成「待卖出」。
     """
     v2 = bool(_setting('rec_sim_board_price_v2', REC_SIM_BOARD_PRICE_V2))
     defer = bool(_setting('rec_sim_defer_limit_down', REC_SIM_DEFER_LIMIT_DOWN))
@@ -339,6 +346,8 @@ def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str =
         by_date[r['rec_date']].append(r)
     orders, skipped = [], []
     last_rec_date = max(by_date) if by_date else ''
+    # 全库最后一天（2026-12-25）：用来区分「次日日K还没入库」与「这只票自己缺下一根（停牌/长期无数据）」
+    bars_last_date = max((b[-1][0] for b in (bars or {}).values() if b), default='')
     for d in sorted(by_date):
         for r in by_date[d]:
             code = (r['symbol'] or '')[2:]
@@ -464,7 +473,23 @@ def plan(recs: List[Dict], bars: Dict[str, List[tuple]], mode: str, entry: str =
                                        (entry_note or sealed_note),
                                        '买入已发生·卖出待定（次日K未入库）') if x])})
                     continue
-                skipped.append((r, '次日无K线(未成交/停牌)'))
+                if pending_out is not None and d == bars_last_date:
+                    # 2026-12-25：中间那天买入、买得进去，但次日的日K还没入库（今晚同步）→
+                    # 卖出价定不下来。**只做展示**：不进 orders（不占资金）、不进 skipped、不进已实现，
+                    # 明细与曲线仍逐分相等；等次日日K入库，它自动变成完整一笔（届时不再走这里）。
+                    if price <= 0:
+                        skipped.append((r, '价格数据为 0（停牌/缺数据）'))
+                        continue
+                    pending_out.append({
+                        'rec_date': d, 'buy_date': buy_date, 'sell_date': '',
+                        'entry_price': price, 'r': r,
+                        'symbol': r['symbol'], 'name': r['name'], 'score': r['score'],
+                        'note': '；'.join([x for x in (
+                            (entry_note or sealed_note),
+                            '买入已发生·次日日K未入库→卖出待定') if x]),
+                    })
+                    continue
+                skipped.append((r, '次日无K线(停牌/长期无数据)'))
                 continue
             sell_i = idx + 1
             shifted = ''
@@ -849,10 +874,13 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
             if not mins:
                 mins = defaultdict(dict)
             mins[(code, day)].update(_bars)
+    # pending（2026-12-25）：中间那天买入、次日日K未入库的票 —— 只展示，不占资金、不进已实现
+    pending = []
     orders, skipped = plan(recs, bars, mode, entry='tailclose',
                            auction_max_gap=auction_max_gap, strict_seal=strict_seal,
                            mins=mins, entry_window=entry_window, entry_rule=entry_rule,
-                           live_bars=live_bars, allow_open=include_open)
+                           live_bars=live_bars, allow_open=include_open,
+                           pending_out=(pending if include_open else None))
     regime_map = None
     if regime:
         from services.pick import market_regime
@@ -935,6 +963,24 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
         })
     open_rows.sort(key=lambda r: (r['buyDate'] or '', r['symbol'] or ''))
 
+    # 待卖出·次日日K未入库（2026-12-25）：中间那天买入的票 —— 买得进去，但次日的日K还没入库
+    #（当日日K 18:15~20:15 才同步），卖出价定不下来。**不进已平仓、不进持仓中、不占资金**：
+    # 它只说明「当天确实买进去了」；这批钱在本回测口径里没有被占用，所以股数/成本没有对应值 ——
+    # 留空，不编数。真实占用（模拟盘）是多少不归这条口径管。
+    pending_rows = []
+    for _p in pending:
+        pending_rows.append({
+            'symbol': _p.get('symbol'), 'name': _p.get('name'), 'score': _p.get('score'),
+            'recDate': _p.get('rec_date'), 'buyDate': _p.get('buy_date'), 'sellDate': '',
+            'buyPrice': _p.get('entry_price'), 'sellPrice': None,
+            'shares': None, 'cost': None, 'proceeds': None,
+            'pnl': None, 'ret': None, 'pending': True,
+            'statusText': '待卖出·次日日K未入库',
+            'shape': _shape_of(_p),
+            'note': _p.get('note') or '',
+        })
+    pending_rows.sort(key=lambda r: (r['buyDate'] or '', r['symbol'] or ''))
+
     # 被剔除的票：`plan()` 的 skipped 是 (推荐行, 原因)，`run()` 的 unsold 是 (推荐行, 原因)
     # （现金不足一手、总敞口已满这类只有撮合阶段才知道），两边都要列。
     skipped_rows = []
@@ -974,9 +1020,11 @@ def trades_detail(months: int = 3, capital: float = 100000.0, mode: str = 'open'
             'pnlTotal': round(raw_pnl, 2),
             'openCount': len(open_rows),
             'openCost': open_cost,
+            'pendingCount': len(pending_rows),
         },
         'rows': rows[:limit],
         'openRows': open_rows,
+        'pendingRows': pending_rows,
         # 当日形态（2026-12-22）：把"这批票到底是哪种形态、哪种形态历史上更稳"
         # 摆在明细旁边。形态统计只读、只描述，不改任何判据。
         'shapeStats': _shape_stats(rows),
