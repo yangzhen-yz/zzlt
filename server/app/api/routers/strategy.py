@@ -131,6 +131,40 @@ async def get_predictions(date_str: str = None, verified: int = None, include_to
         raise HTTPException(status_code=500, detail=f"获取预测记录失败: {str(error)}")
 
 
+@router.get("/api/strategy/factor-health", tags=["策略管理"])
+async def get_factor_health(days: int = 90):
+    '''因子评价体检面板（P0-③ 2026-12-27）
+
+    四个板块：IC 覆盖率（每个因子落库率 + 可评性）、权重塔边告警、
+    因子相关性矩阵、IC decay（1/3/5/10 日前向超额收盰）。
+
+    **只读**：不改权重、不改评分、不改任何线上行为。
+    采用锚定交易日口径（周末批次归到周五），与 IC 引擎、回测报告同源。
+    '''
+    from services.strategy.factor_health import build_factor_health
+    try:
+        data = await asyncio.to_thread(build_factor_health, days)
+        return {"success": True, "data": data}
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=f"因子体检失败: {str(error)}")
+
+
+@router.get("/api/strategy/calibration", tags=["策略管理"])
+async def get_score_calibration(days: int = 180):
+    """分数→胜率校准曲线（P1-①，只读）。
+
+    回答"分越高是不是越准"：按分数段给样本量、胜率、次日均值与单调性判断。
+    数据源是 strategy_predict_records 里已核验的行（扫描全样本，不只推荐那 3 只）。
+    **不改任何评分/门槛/下单**，纯查询。
+    """
+    try:
+        from services.strategy.calibration import get_calibration
+        curve = get_calibration(days=days)
+        return {"success": True, "data": curve}
+    except Exception as e:
+        return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+
 @router.get("/api/optimization/history", tags=["自动优化"])
 async def get_optimization_history(module: str = '', limit: int = 50):
     """查询自动优化历史"""
