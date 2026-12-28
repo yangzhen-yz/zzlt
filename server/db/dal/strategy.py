@@ -81,15 +81,18 @@ def save_predictions(predictions: List[Dict]) -> bool:
                    (predict_date, symbol, name, score, label, predict_direction,
                     outer_ratio, volume_ratio, turnover_rate, change_percent,
                     weibi, avg_price_deviation, amplitude, market_change,
-                    position, main_capital_inflow, holder_structure)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    position, main_capital_inflow, holder_structure,
+                    rps, fundamental_roe, fundamental_yoy, smart_money_net_amt)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                 (p['predict_date'], p['symbol'], p['name'], p['score'], p['label'],
                  p['predict_direction'], p.get('outer_ratio', 0), p.get('volume_ratio', 0),
                  p.get('turnover_rate', 0), p.get('change_percent', 0),
                  p.get('weibi', 0), p.get('avg_price_deviation', 0),
                  p.get('amplitude', 0), p.get('market_change', 0),
                  p.get('position', 0), p.get('main_capital_inflow', 0),
-                 p.get('holder_structure', 0))
+                 p.get('holder_structure', 0),
+                 p.get('rps'), p.get('fundamental_roe'), p.get('fundamental_yoy'),
+                 p.get('smart_money_net_amt'))
             )
         conn.commit()
         conn.close()

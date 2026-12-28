@@ -127,6 +127,13 @@ def plan_exit(*, symbol: str, cost: float, price: float, buy_date: str = '',
     # 每条独立、缺数据则 available=False（绝不误触发），与既有三机制并列；
     # 只算计划不动作，仅 exit_rules_live_enabled=True 才接管（见 position.py 映射）。
     user4_on = bool(_set('exit_rules_user4_enabled', 'EXIT_RULES_USER4_ENABLED', True))
+    # P0-⑤（2026-12-27）u1/u2 影子门控（默认关）。
+    # u1（放量滞涨）原来因量能 key 不匹配恒不触发、u2（尾盘偷袭）原来没有生产调用方，
+    # 这两条在线上**从未产生过任何可验证样本**（exit_signal_log 从来 0 行）。
+    # 按影子纪律（先记录后裁决）：这次把数据接通、让命中可见，但**不接管动作**；
+    # 等攒够配对样本后由用户拍板再打开。u3/u4 维持现状不变。
+    _u12_live = bool(_set('exit_rules_user4_u12_live_enabled',
+                          'EXIT_RULES_USER4_U12_LIVE_ENABLED', False))
     _now = (now_hm or datetime.now().strftime('%H:%M'))
     _market_down = bool(market_down)
     _day_gain = day_gain_pct  # 今日涨跌幅%；缺失则相关规则不可用，严禁回落到持仓盈亏
@@ -198,7 +205,39 @@ def plan_exit(*, symbol: str, cost: float, price: float, buy_date: str = '',
         {'id': 'u4', 'label': '逆势抗跌', 'hit': u4_hit,
          'line': None, 'detail': u4_detail, 'available': u4_avail},
     ]
-    hit = next((m['id'] for m in mechs if m['hit']), '')
+    # P0-⑤：u1/u2 在门控关闭时只做展示，不参与“哪条机制命中”的判定
+    _act_mechs = [m for m in mechs if _u12_live or m['id'] not in ('u1', 'u2')]
+    for _m in mechs:
+        if _m['id'] in ('u1', 'u2'):
+            _m['shadow'] = not _u12_live
+            if _m['hit'] and not _u12_live:
+                _m['detail'] = f"{_m['detail']}（影子：只记录不接管）"
+    # ===== P1-②（2026-12-27）卖出评分：把多机制命中压成一个可比的连续量 =====
+    # 只是**解释性数字**：不参与 action 判定、不改推送、不改优先级。
+    # 之所以要它：机制是"布尔命中"，没法比"离止损还差 1%"和"已经跌破 3%"谁更该走。
+    _MECH_PTS = {'fixed': 35, 'logic': 25, 'time': 15,
+                 'u1': 20, 'u2': 20, 'u3': 30, 'u4': 15}
+    _parts: Dict[str, float] = {}
+    for _m in mechs:
+        # 复查修正（2026-12-27）：影子机制（u1/u2 门控关时）**不计入 sellScore** ——
+        # 它们不接管动作，计进分数会出现“评分高但不卖”的自相矛盾。
+        # 影子命中单独列在 shadowHits 里，供观察用。
+        if _m.get('hit') and _m.get('available') and not _m.get('shadow'):
+            _parts[_m['id']] = float(_MECH_PTS.get(_m['id'], 0))
+    # 贴近止损线的连续项：离止损线越近分越高（0~20 分，按距止损 0%~5% 线性）
+    _prox = 0.0
+    if effective_stop and price and float(price) > 0:
+        _dist_pct = (float(price) - float(effective_stop)) / float(price) * 100.0
+        _prox = max(0.0, min(20.0, (1.0 - max(0.0, _dist_pct) / 5.0) * 20.0))
+        _parts['proximity'] = round(_prox, 2)
+    # 时间压力：持有已过时间止损门槛的天数（0~10 分，每天 2 分）
+    _timep = 0.0
+    if days_held is not None and days_held > days_cfg:
+        _timep = min(10.0, (days_held - days_cfg) * 2.0)
+        _parts['timePressure'] = round(_timep, 2)
+    sell_score = round(min(100.0, sum(_parts.values())), 1)
+
+    hit = next((m['id'] for m in _act_mechs if m['hit']), '')
     labels = {'fixed': '止损离场', 'logic': f'逻辑离场（跌破MA{ma_days}）',
               'time': '时间止损（持有到期未达标）',
               'u1': '出货离场（放量滞涨）', 'u2': '尾盘减仓（偷袭）',
@@ -209,12 +248,15 @@ def plan_exit(*, symbol: str, cost: float, price: float, buy_date: str = '',
         'action': 'exit' if hit else 'hold',
         'action_label': labels.get(hit, '继续持有'),
         'hit': hit,
-        'reason': next((m['detail'] for m in mechs if m['hit']), '三条机制均未触发'),
+        'reason': next((m['detail'] for m in _act_mechs if m['hit']), '三条机制均未触发'),
         'mechanisms': mechs,
         'stop': _round(effective_stop),
         'ma20': _round(ma20),
         'daysHeld': days_held,
         'pnlPct': round(pnl, 2),
+        'sellScore': sell_score,
+        'sellScoreParts': _parts,
+        'shadowHits': [m['id'] for m in mechs if m.get('shadow') and m.get('hit')],
         'asOf': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
     }
     if target_price:
@@ -222,22 +264,84 @@ def plan_exit(*, symbol: str, cost: float, price: float, buy_date: str = '',
     return out
 
 
+def _detect_late_spike(quote: Optional[dict]):
+    '''尾盘偷袭检测（P0-⑤ 2026-12-27）：给 u2 产生调用方。
+
+    本地没有可用的“逐笔/分时”数据：5 分钟库（history_minute.db）只覆盖推荐池的活跃票，
+    且是盘后前向采集的，盘中拿不到。所以只能用**日内形态**近似“尾盘冲高”：
+      · 当日涨幅 ≥ 3%（真涨起来了，不是平盘磨上去）；
+      · 现价贴日内最高价（距最高 ≤ 0.5%）→ 是冲到顶的，不是慢慢磨上去的；
+      · 站上当日均价（avgPriceDeviation > 0）→ 买盘在把价推上去；
+      · **排除涨停**（涨幅 ≥ 9.5%）：涨停板不是“偷袭”，是封板，不能用它触发减仓。
+    数据不足一律返回 False（缺数据不误触发）。返回 (late_spike, note)。
+    '''
+    if not isinstance(quote, dict):
+        return False, '行情缺失'
+
+    def _f(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    price = _f(quote.get('priceRaw') or quote.get('price'))
+    high = _f(quote.get('highRaw') or quote.get('high'))
+    chg = _f(quote.get('changePercent'))
+    dev = _f(quote.get('avgPriceDeviation'))
+    if price is None or high is None or chg is None:
+        return False, '日内高点/现价/涨幅缺失'
+    if chg >= 9.5:
+        return False, f'涨停({chg:+.1f}%)不算尾盘偷袭'
+    if chg < 3.0:
+        return False, f'当日涨幅 {chg:+.1f}% < 3%，没有冲高'
+    if high <= 0 or price < high * 0.995:
+        return False, f'现价{price:.2f}距日内高点{high:.2f}还差 {max(0.0, 100*(1-price/high)):.1f}%，不是贴顶'
+    if dev is not None and dev <= 0:
+        return False, f'现价未站上均价（偏离 {dev:+.2f}%），不是尾盘推价'
+    return True, f'尾盘冲高：涨幅{chg:+.1f}%、现价{price:.2f}贴日高{high:.2f}'
+
+
+def _limit_up_pct(symbol: str, name: str = '') -> float:
+    """涨停板幅（%），与 position._limit_down_pct 同口径。
+
+    主板 10% / 主板 ST 5% / 创业板·科创板 20%（ST 同为 20%）/ 北交所 30%。
+    缺名称时无法识别 ST，按 10% 处理（宁可判不出涨停，也不误判成涨停触发 u1）。
+    """
+    sym = (symbol or '').lower()
+    code = sym[-6:] if len(sym) >= 6 else sym
+    nm = (name or '').upper().replace(' ', '')
+    if code.startswith(('300', '301', '688', '689')):
+        return 20.0
+    if code.startswith(('4', '8')):
+        return 30.0
+    if ('ST' in nm) or ('退' in nm):
+        return 5.0
+    return 10.0
+
+
 def gather_sell_context(symbol: str, quote: Optional[dict] = None) -> Dict:
     """为 u1/u4 准备真实数据（best-effort，缺数据即返回空，绝不误触发）。
 
-    返回 {yest_limit_up, vol_today, vol_yest, sector_down}：
-      · yest_limit_up：昨日收盘≈涨停价（主板 10% 近似；ST/科创/创业板的 5%/20% 暂未细分）；
+    返回 {yest_limit_up, vol_today, vol_yest, sector_down, late_spike, late_spike_note}：
+      · yest_limit_up：昨日收盘 ≈ round(前一日收盘 × (1+板幅), 2)（板幅按板块/ST 算，
+        见 `_limit_up_pct`；quote 带 name 才能识别 ST）；
       · vol_today/vol_yest：今量/昨量（手），u1 量比用；
       · sector_down：板块当日方向（best-effort；本地暂缺实时板块涨跌缓存 → 恒为 None，
-        由 u4 逻辑按“未知则按大盘弱近似”处理，不会因未知而误触发）。
+        由 u4 逻辑按“未知则按大盘弱近似”处理，不会因未知而误触发）；
+      · late_spike：尾盘偷袭近似检测（见 `_detect_late_spike`，u2 用）。
     仅在持仓诊断（position.py）调用，单票少、本地只读 kline_cache，开销可忽略。
     """
     out = {'yest_limit_up': False, 'vol_today': None, 'vol_yest': None, 'sector_down': None}
     if not symbol:
         return out
     # 今日成交量（实时 quote）
+    # P0-⑤（2026-12-27）**key 修复**：原来只试 ('volume','vol','volume_hand')，
+    # 而行情 dict 里实际的键是 **volumeRaw**（腾讯行情原生字段），
+    # 所以 u1（放量滞涨）的 vol_today 恒为 None、规则永远不可用。
+    # 单位：腾讯行情 volumeRaw 与 kline_cache 的 volume 都是**手**（已核：600258 11-25 两边
+    # 216831 手 vs 21683100 股，比例恰好 100），u1 的量比不会因单位错配而失效。
     if isinstance(quote, dict):
-        for k in ('volume', 'vol', 'volume_hand'):
+        for k in ('volumeRaw', 'volume', 'vol', 'volume_hand'):
             v = quote.get(k)
             if v is not None:
                 try:
@@ -259,21 +363,32 @@ def gather_sell_context(symbol: str, quote: Optional[dict] = None) -> Dict:
             if len(arr) >= 1:
                 today = _date.today().strftime('%Y-%m-%d')
                 # 取严格早于今日的最近一根 = 昨日（若缓存已含今日则用前一根，避免用错日）
-                yest = None
-                for r in reversed(arr):
-                    if r[0] < today:
-                        yest = r
+                y_idx = None
+                for i in range(len(arr) - 1, -1, -1):
+                    if arr[i][0] < today:
+                        y_idx = i
                         break
-                if yest is None:
-                    yest = arr[-1]
-                prec = float(yest[2])            # 昨收
-                vol_yest = float(yest[5])        # 昨量(手)
-                lim = round(prec * 1.1 + 1e-9, 2)
-                out['yest_limit_up'] = abs(prec - lim) < 0.011
-                out['vol_yest'] = vol_yest
+                if y_idx is None:
+                    y_idx = len(arr) - 1
+                yest = arr[y_idx]
+                out['vol_yest'] = float(yest[5])        # 昨量(手)
+                # 复查修正（2026-12-27）：原判据是 `prec = 昨收; lim = round(prec*1.1,2);
+                # abs(prec - lim) < 0.011` —— 拿昨收和“昨收×1.1”比，**永远为 False** →
+                # 就算这次把量能 key 修对了，u1 的 yest_limit_up 仍恒 False、规则仍不可用。
+                # 正确判据：昨日收盘 ≈ round(前一日收盘 × (1+板幅), 2)。
+                # 板幅按板块/ST 算（主板 10% / 双创 20% / 北交所 30% / ST 5%）。
+                if y_idx >= 1:
+                    y_close = float(yest[2])
+                    prev_close = float(arr[y_idx - 1][2])
+                    _nm = (quote or {}).get('name') if isinstance(quote, dict) else ''
+                    _pct = _limit_up_pct(symbol, _nm or '')
+                    lim = round(prev_close * (1.0 + _pct / 100.0) + 1e-9, 2)
+                    out['yest_limit_up'] = abs(y_close - lim) < 0.011
     except Exception:
         # 任何取数异常都不应让卖出判定误触发：保持默认空值
         _quiet_swallow('services.portfolio.exit_rules', '<module>')
+    # P0-⑤：u2（尾盘偷袭）的生产调用方——原来这个参数没人传，u2 永远不可用。
+    out['late_spike'], out['late_spike_note'] = _detect_late_spike(quote)
     return out
 
 

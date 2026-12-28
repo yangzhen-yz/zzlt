@@ -473,6 +473,12 @@ async def hot_stock_buttons_scan(codes: str = '', force: bool = False, pool_only
                 'position': score_data.get('base_scores', {}).get('position', 0),
                 'main_capital_inflow': score_data.get('factor_values', {}).get('main_capital_inflow', 0) or 0,
                 'holder_structure': score_data.get('base_scores', {}).get('holder_structure', 0),
+                # P0-④（2026-12-27）：rps/fundamental/smart_money 的真实值第一次落库，
+                # 之前这三个因子根本没落过库，IC 覆盖率卡在 10/13（权重学习对它们只会记“非数据库因子”）。
+                'rps': score_data.get('factor_values', {}).get('rps'),
+                'fundamental_roe': (score_data.get('factor_values', {}).get('fundamental') or {}).get('roe'),
+                'fundamental_yoy': (score_data.get('factor_values', {}).get('fundamental') or {}).get('net_profit_yoy'),
+                'smart_money_net_amt': (score_data.get('factor_values', {}).get('smart_money') or {}).get('net_amt'),
             })
         if predictions:
             # 2026-10-24：SQLite 写包 to_thread，避免写锁等待冻住事件循环

@@ -643,6 +643,15 @@ SPEC: List[Dict[str, Any]] = [
         'impact': None,
     },
     {
+        'key': 'exit_rules_user4_u12_live_enabled', 'cfg': 'EXIT_RULES_USER4_U12_LIVE_ENABLED',
+        'kind': 'bool',
+        'label': '用户卖点 u1/u2 接管动作（放量滞涨 / 尾盘偷袭）', 'group': '卖出规则', 'live': True,
+        'note': 'u1 曾因量能 key 不匹配恒不触发、u2 曾没有生产调用方，两条线上从未有过样本；'
+                '12-27 接通数据后**默认仍关**：命中可见（标「影子：只记录不接管」）但不覆盖动作。'
+                '需先攒够配对样本再由用户拍板打开',
+        'impact': None,
+    },
+    {
         'key': 'sim_sell_dedupe_by_day', 'cfg': 'SIM_SELL_DEDUPE_BY_DAY', 'kind': 'bool',
         'label': '模拟盘卖出建议按「当日」去重', 'group': '模拟盘', 'live': True,
         'note': '改造前：去重键 (symbol,side,source) 取自最近 200 条 pending+filled、不带日期，'

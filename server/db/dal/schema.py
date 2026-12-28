@@ -224,6 +224,11 @@ def init_db():
                 actual_direction TEXT DEFAULT '',
                 is_correct INTEGER DEFAULT NULL,
                 created_at DATETIME DEFAULT (datetime('now', '+8 hours')),
+                rps REAL DEFAULT NULL,
+                fundamental_roe REAL DEFAULT NULL,
+                fundamental_yoy REAL DEFAULT NULL,
+                smart_money_net_amt REAL DEFAULT NULL,
+                anchor_date TEXT DEFAULT NULL,
                 UNIQUE(predict_date, symbol))''')
         # 索引（2026-07-06 A-）：strategy_predict_records 按日期查询 + 未验证筛选是高频路径
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_strategy_predict_date ON strategy_predict_records(predict_date)')
@@ -438,6 +443,19 @@ def init_db():
         for _col, _type in [('position', 'REAL DEFAULT 0'),
                              ('main_capital_inflow', 'REAL DEFAULT 0'),
                              ('holder_structure', 'REAL DEFAULT 0')]:
+            try:
+                cursor.execute(f'ALTER TABLE strategy_predict_records ADD COLUMN {_col} {_type}')
+            except Exception:
+                _quiet_swallow('db.dal.schema', 'init_db')
+        # P0-②（2026-12-27）因子真实值落库：rps / fundamental(roe,yoy) / smart_money
+        # 为什么要加：三个因子从来没落过库，factor_ic 的 FACTOR_COLUMNS
+        # 里没它们，IC 覆盖率卡在 10/13，权重学习对它们记“非数据库因子”。
+        # anchor_date：非交易日批次锚定到的真实交易日，评价口径用它去重（见 strategy.py）。
+        for _col, _type in [('rps', 'REAL DEFAULT NULL'),
+                             ('fundamental_roe', 'REAL DEFAULT NULL'),
+                             ('fundamental_yoy', 'REAL DEFAULT NULL'),
+                             ('smart_money_net_amt', 'REAL DEFAULT NULL'),
+                             ('anchor_date', 'TEXT DEFAULT NULL')]:
             try:
                 cursor.execute(f'ALTER TABLE strategy_predict_records ADD COLUMN {_col} {_type}')
             except Exception:

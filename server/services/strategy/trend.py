@@ -2037,6 +2037,16 @@ async def scan_trend_scan_results(force: bool = False):
         except Exception as e:
             print(f'[趋势扫描] 聪明钱预取失败（不影响扫描）: {e}')
 
+        # 复查修正（2026-12-27）：trend 路调 calc_stock_score_v2 一直没传 rps_data →
+        # factor_values['rps'] 恒 None → P0-④ 想补落库的 rps 列在这条路仍是空。
+        # 这里一次性预取 RPS 映射（rps_cache，裸 6 位码），逐票注入。
+        rps_map: Dict[str, float] = {}
+        try:
+            from services.strategy.rps import get_rps_map
+            rps_map = await get_rps_map() or {}
+        except Exception as e:
+            print(f'[趋势扫描] RPS 预取失败（不影响扫描）: {e}')
+
         async def process_one_stock(symbol: str) -> Optional[Dict]:
             async with get_scan_semaphore():
                 try:
@@ -2132,11 +2142,16 @@ async def scan_trend_scan_results(force: bool = False):
                         sm = sm_map.get(symbol.lower())
                         sm_data = {'on_board': True, 'net_amt': (sm or {}).get('net_amt', 0),
                                    'appearances': (sm or {}).get('appearances', 0)} if sm else None
+                        _rps_val = rps_map.get(symbol.lower())
+                        if _rps_val is None:
+                            _rps_val = rps_map.get(symbol[-6:])
                         strategy_score = calc_stock_score_v2(realtime_data, weights,
                                                              market_change=market_change,
                                                              trend_result=trend_result,
                                                              fund_flow_data=ff,
                                                              holder_data=hd,
+                                                             rps_data=({'rps': _rps_val}
+                                                                       if _rps_val is not None else None),
                                                              fundamental_data=fd,
                                                              smart_money_data=sm_data)
 
@@ -2230,6 +2245,15 @@ async def scan_trend_scan_results(force: bool = False):
                             'avg_price_deviation': realtime_data.get('avgPriceDeviation', 0),
                             'amplitude': realtime_data.get('amplitude', 0),
                             'market_change': market_change,
+                            # P0-④（2026-12-27）：追补因子真实值（原来这路只落 8 个旧因子列，
+                            # position/main_capital_inflow/holder_structure 三列永远是 0，IC 样本被稀释且会被当成“无数据”）。
+                            'position': score_data.get('base_scores', {}).get('position', 0),
+                            'main_capital_inflow': score_data.get('factor_values', {}).get('main_capital_inflow', 0) or 0,
+                            'holder_structure': score_data.get('base_scores', {}).get('holder_structure', 0),
+                            'rps': score_data.get('factor_values', {}).get('rps'),
+                            'fundamental_roe': (score_data.get('factor_values', {}).get('fundamental') or {}).get('roe'),
+                            'fundamental_yoy': (score_data.get('factor_values', {}).get('fundamental') or {}).get('net_profit_yoy'),
+                            'smart_money_net_amt': (score_data.get('factor_values', {}).get('smart_money') or {}).get('net_amt'),
                         })
                 # 清理不需要返回给前端的字段
                 # 涨跌幅并进 details：save_trend_scan_results 只持久化 details_json，
