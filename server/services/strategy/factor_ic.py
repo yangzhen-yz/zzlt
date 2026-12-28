@@ -21,11 +21,35 @@ from typing import Dict, List, Optional
 
 
 # 参与评价的因子列（strategy_predict_records 已持久化的因子）
+# P0-④（2026-12-27）：rps / fundamental / smart_money 三类因子的真实值第一次落库，
+# IC 覆盖率从 10 列扩到 14 列（fundamental 拆 ROE 与净利同比两列）。
 FACTOR_COLUMNS = [
     'outer_ratio', 'volume_ratio', 'turnover_rate', 'change_percent',
     'weibi', 'avg_price_deviation', 'amplitude', 'position',
     'main_capital_inflow', 'holder_structure',
+    'rps', 'fundamental_roe', 'fundamental_yoy', 'smart_money_net_amt',
 ]
+
+
+def dedupe_by_anchor(rows: List[Dict]) -> List[Dict]:
+    '''按 (锚定交易日, symbol) 去重（P0-②）2026-12-27）。
+
+    背景：周六/周日手工运行产生的预测批次用的是上一个交易日的收盘快照，
+    它们的“次日”实际是锚定交易日的下一个交易日（已写入 anchor_date）。
+    不去重就会把同一批收盘预测当成三个截面日计入 IC，样本虚高、截面变薄。
+    同锚定日同票保留 predict_date 最新的一行（周末批次比周五那批新）。
+    '''
+    out = {}
+    for r in rows:
+        d = r.get('anchor_date') or r.get('predict_date')
+        if not d:
+            continue
+        sym = str(r.get('symbol') or '').lower()
+        key = (d, sym)
+        prev = out.get(key)
+        if prev is None or str(r.get('predict_date') or '') >= str(prev.get('predict_date') or ''):
+            out[key] = r
+    return list(out.values())
 
 # IC 计算参数
 IC_MIN_CROSS_SECTION = 10   # 单个截面日最少样本数（少于则该日不参与IC）
@@ -82,10 +106,10 @@ def compute_factor_ic_stats(rows: List[Dict], lookback_days: int = 30) -> Dict[s
     Returns:
         {factor: {ic_mean, ic_std, ic_ir, ic_positive_ratio, n_days, n_total}}
     """
-    # 按截面日分组
+    # 按截面日分组（P0-②：用锚定交易日，周末批次归到周五那个截面）
     by_date: Dict[str, List[Dict]] = {}
     for r in rows:
-        d = r.get('predict_date')
+        d = r.get('anchor_date') or r.get('predict_date')
         if d and r.get('actual_change') is not None:
             by_date.setdefault(d, []).append(r)
 

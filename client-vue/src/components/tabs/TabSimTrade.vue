@@ -119,25 +119,33 @@
             <td class="num" :class="p.pnl >= 0 ? 'up' : 'down'">
               {{ p.pnl >= 0 ? '+' : '' }}{{ fmtNum(p.pnl) }} ({{ p.pnlPct }}%)
             </td>
-            <td class="num">{{ p.shares }}</td>
+            <td class="num">
+              {{ p.shares }}
+              <!-- 2026-12-25：T+1 按批次，可卖 < 总股数 时标出来（当日买入的那批当天不可动） -->
+              <small v-if="sellableQty(p) < (p.shares || 0)" class="mono"
+                >（可卖 {{ sellableQty(p) }}）</small
+              >
+            </td>
             <td class="num">{{ p.costPrice }}</td>
             <td class="num">{{ fmtNum(p.marketValue) }}</td>
             <td class="num">{{ p.weight }}%</td>
             <td class="ops">
+              <!-- 2026-12-25：按**当日可卖股数**限量（T+1：当日买入的部分当天不能卖）。
+                   之前「清仓」直接按总股数下单，会点出一张含当日新买部分的违规单。 -->
               <button
                 v-if="halfQty(p) > 0"
                 class="mini"
-                :disabled="busy || p.advice?.locked"
-                :title="p.advice?.locked ? p.advice.lockedReason : '卖出一半，取整到 100 股'"
+                :disabled="busy"
+                :title="sellTitle(p, '卖出一半，取整到 100 股')"
                 @click="onSell(p, halfQty(p))"
               >
                 半仓
               </button>
               <button
                 class="mini sell"
-                :disabled="busy || p.advice?.locked"
-                :title="p.advice?.locked ? p.advice.lockedReason : '按现价卖出全部持仓'"
-                @click="onSell(p, p.shares)"
+                :disabled="busy || sellableQty(p) <= 0"
+                :title="sellTitle(p, '按现价卖出全部可卖持仓')"
+                @click="onSell(p, sellableQty(p))"
               >
                 清仓
               </button>
@@ -353,9 +361,23 @@
       busy.value = false
     }
   }
-  // 半仓数量：取整到 100 股；不足一手返回 0，按钮不出现
+  // 2026-12-25：当日可卖股数（后端按**批次**算，见 services/portfolio/sim_lots.py）。
+  // T+1：当日买入的那部分当天不可动，老口径按整仓一个买入日判会把当天新买的也放行。
+  function sellableQty(p) {
+    const v = Number(p && p.sellableQty)
+    return Number.isFinite(v) ? v : Number((p && p.shares) || 0)
+  }
+  // 半仓数量：按**当日可卖**股数的一半取整到 100 股；不足一手返回 0，按钮不出现
   function halfQty(p) {
-    return Math.floor(((p && p.shares) || 0) / 2 / 100) * 100
+    return Math.floor(sellableQty(p) / 2 / 100) * 100
+  }
+  // 按钮提示：可卖 < 总股数时说清楚差多少是被 T+1 锁住的
+  function sellTitle(p, base) {
+    const sq = sellableQty(p)
+    const total = Number((p && p.shares) || 0)
+    if (sq <= 0) return 'T+1：当日买入的部分今天不可卖，明日才可卖'
+    if (sq < total) return base + '（可卖 ' + sq + ' / 共 ' + total + ' 股，其余当日买入 T+1 锁定）'
+    return base
   }
   // 手动卖出（2026-10-23）：给模拟持仓一个按现价直接了结的出口，
   // 不用等诊断触发止损/止盈才生成卖单。qty 由按钮算好，后端仍做 T+1 与持仓校验。

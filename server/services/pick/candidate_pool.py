@@ -31,6 +31,8 @@
 import os
 import re
 import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
@@ -49,6 +51,145 @@ _DDL = '''CREATE TABLE IF NOT EXISTS daily_candidate_pool (
     created_at TEXT,
     PRIMARY KEY (pool_date, symbol)
 )'''
+
+# ========== 降级可观测（2026-12-25） ==========
+#
+# 原来"无 pandas -> 退回热搜池"只 print 一行：不看日志就完全不知道入口已经换了口径。
+# 而入口换口径 = 推荐范围从"全市场海选"缩回"人气榜"，能力悄悄少了大半 ——
+# 与 2026-10-15"因子权重学习崩 40 天"同型事故：看起来一切正常，其实是能力少了。
+#
+# 现在把每一次结局记成可读状态，"正常->降级"的翻转那一刻推一次告警
+#（限频通道每日上限 2 次，与写锁/自愈等真故障告警共用配额，不会刷屏）。
+#
+# 两份状态分开记，因为它们回答的是两个不同的问题：
+#   * _RUN_STATE  = 海选**算**出来没有（build_pool 的结局）
+#   * _LOAD_STATE = 消费方**实际拿到**的池子有多旧（load_pool 的结局）
+# 池子过期/缺失也算降级，但**不告警**：周末与节假日会白烧掉每日配额。
+_LOCK = threading.Lock()
+
+_RUN_STATE: Dict[str, object] = {
+    'ts': 0.0, 'ok': False, 'degraded': False, 'reason': '', 'detail': '',
+    'poolDate': '', 'poolSize': 0, 'fallback': '', 'degradedSince': 0.0,
+    'alerted': False, 'alertedAt': 0.0, 'runs': 0, 'degradeCount': 0,
+}
+
+_LOAD_STATE: Dict[str, object] = {
+    'ts': 0.0, 'ok': False, 'degraded': False, 'reason': '', 'detail': '',
+    'poolDate': '', 'poolSize': 0, 'ageDays': None, 'fallback': '', 'runs': 0,
+}
+
+# 原因 -> 人能直接照着做的下一步
+_REASON_HINT = {
+    'disabled': '候选池开关关闭（配置项 CANDIDATE_POOL_ENABLED），这是配置不是故障',
+    'pandas_missing': '未安装 pandas：pip install -r server/requirements.txt',
+    'kline_stale': '本地日K不够新：python server/scripts/backfill_kline.py --mode sync',
+    'empty_kline': '本地日K区间内没有数据：同上重跑同步',
+    'scope_empty': '选票范围过滤后一只不剩：检查股票范围配置与名录',
+    'pool_missing': '库里没有海选池记录：等 09:00 盘前海选跑一次',
+    'pool_bad_date': '池日期无法解析：查 daily_candidate_pool.pool_date',
+    'pool_expired': '最近一次海选超过 5 天，视为过期不用：等 09:00 盘前海选补上',
+    'exception': '海选执行异常：看日志里 [候选池] 那行',
+}
+
+
+def _import_pandas():
+    """取 pandas。拿不到就返回 (None, 错误串) —— 调用方据此记账并降级，不静默。"""
+    try:
+        import pandas as pd
+        return pd, ''
+    except Exception as e:
+        return None, '%s: %s' % (type(e).__name__, e)
+
+
+def _alert_degrade(reason: str, detail: str, fallback: str) -> None:
+    """降级告警：走共享限频通道（每日上限 2 次）。推不出去也不影响海选本身。"""
+    hint = _REASON_HINT.get(reason, '')
+    text = ('[候选池降级] 入口口径退回%s，原因：%s（%s）。%s。'
+            '今日推荐范围会从"全市场海选"缩回"人气榜"，胜率统计口径也随之变化。'
+            % (fallback or '热搜池', reason, detail or '无详情', hint))
+    pushed = False
+    try:
+        from services.ops.alert_throttle import push_non_stock_alert
+        pushed = bool(push_non_stock_alert(text, source='candidate_pool_degrade'))
+    except Exception as e:
+        print('[候选池] 降级告警推送失败（忽略）: %s: %s' % (type(e).__name__, e))
+    with _LOCK:
+        _RUN_STATE['alerted'] = pushed
+        _RUN_STATE['alertedAt'] = time.time()
+    if not pushed:
+        print('[候选池] 降级告警本次未推送成功（限频配额已满或通道失败），'
+              '状态仍可在 /api/candidate-pool/status 查到')
+
+
+def _record_run(reason: str, degraded: bool, detail: str = '', pool_date: str = '',
+                pool_size: int = 0, fallback: str = '', alert: bool = True) -> None:
+    """记一次 build_pool 的结局；"正常->降级"翻转时推一次告警。"""
+    now = time.time()
+    first_degrade = False
+    with _LOCK:
+        prev = bool(_RUN_STATE.get('degraded'))
+        st = _RUN_STATE
+        st['ts'] = now
+        st['runs'] = int(st.get('runs') or 0) + 1
+        st['ok'] = (reason == 'ok')
+        st['degraded'] = bool(degraded)
+        st['reason'] = reason
+        st['detail'] = (detail or '')[:300]
+        st['poolDate'] = pool_date
+        st['poolSize'] = pool_size
+        st['fallback'] = fallback
+        if degraded:
+            if not prev:
+                st['degradedSince'] = now
+                st['degradeCount'] = int(st.get('degradeCount') or 0) + 1
+                st['alerted'] = False
+            first_degrade = (not prev)
+        else:
+            st['degradedSince'] = 0.0
+    if first_degrade and alert:
+        _alert_degrade(reason, detail, fallback)
+
+
+def _record_load(reason: str, degraded: bool, detail: str = '', pool_date: str = '',
+                 pool_size: int = 0, age_days=None, fallback: str = '') -> None:
+    """记一次 load_pool 的结局（消费方实际拿到什么）。**不告警**。"""
+    now = time.time()
+    with _LOCK:
+        st = _LOAD_STATE
+        st['ts'] = now
+        st['runs'] = int(st.get('runs') or 0) + 1
+        st['ok'] = (reason == 'ok')
+        st['degraded'] = bool(degraded)
+        st['reason'] = reason
+        st['detail'] = (detail or '')[:300]
+        st['poolDate'] = pool_date
+        st['poolSize'] = pool_size
+        st['ageDays'] = age_days
+        st['fallback'] = fallback
+
+
+def last_run_info() -> Dict:
+    """候选池的最近状态（只读快照）：接口与自测都读它。"""
+    with _LOCK:
+        build = dict(_RUN_STATE)
+        load = dict(_LOAD_STATE)
+    for st in (build, load):
+        ts = float(st.get('ts') or 0)
+        st['tsText'] = (datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
+                        if ts else '')
+        st['reasonText'] = _REASON_HINT.get(st.get('reason') or '', '')
+    degraded = bool(build.get('degraded')) or bool(load.get('degraded'))
+    reason = (build.get('reason') if build.get('degraded')
+              else (load.get('reason') if load.get('degraded') else build.get('reason')))
+    return {
+        'degraded': degraded,
+        'reason': reason or '',
+        'reasonText': _REASON_HINT.get(reason or '', ''),
+        'since': build.get('degradedSince') or 0.0,
+        'build': build,
+        'load': load,
+    }
+
 
 
 def _set(key: str, cfg_name: str, default: float) -> float:
@@ -187,8 +328,22 @@ def pool_is_fresh() -> Dict:
 
 
 def build_pool(now: Optional[datetime] = None, persist: bool = True) -> List[Dict]:
-    """向量化海选全市场，产出当日候选池。失败/数据不新返回 []（调用方退回热搜池）。"""
+    """向量化海选全市场，产出当日候选池。失败/数据不新返回 []（调用方退回热搜池）。
+
+    2026-12-25：返回空池不再等于"静默换口径"。每跑一次都记下结局
+    （正常 / 退化了 / 为什么退化），退化的那一刻推一次告警 ——
+    详见本文件「降级可观测」一节与 last_run_info()。
+    """
     if not CANDIDATE_POOL_ENABLED:
+        _record_run('disabled', False, '候选池开关关闭（配置项 CANDIDATE_POOL_ENABLED）',
+                    alert=False)
+        return []
+    # pandas 先查：没有它，数据再新也算不出池子。先查它能把"最可执行的原因"报出来
+    #（装一个包就能修），而不是先撞上"日K不新"这种更泛的原因。
+    pd, pd_err = _import_pandas()
+    if pd is None:
+        _record_run('pandas_missing', True, pd_err, fallback='热搜池')
+        print('[候选池] 无 pandas，跳过海选（退回热搜池）：%s' % pd_err)
         return []
     fresh = pool_is_fresh()
     if not fresh['ok']:
@@ -197,13 +352,9 @@ def build_pool(now: Optional[datetime] = None, persist: bool = True) -> List[Dic
                 else f"最新 {fresh['latest']} 在选股范围里只覆盖 "
                      f"{fresh['covered']}/{fresh['universe']} 只 = {fresh['coverage']*100:.1f}% "
                      f"（< {min_coverage()*100:.0f}%，同步像跑到一半）")
+        _record_run('kline_stale', True, _why, fallback='热搜池')
         print(f'[候选池] [警告] 本地日K不可用：{_why}，本次不出池（退回热搜池）。'
               f'请先补同步：python scripts/backfill_kline.py --mode sync')
-        return []
-    try:
-        import pandas as pd
-    except ImportError:
-        print('[候选池] 无 pandas，跳过海选（退回热搜池）')
         return []
 
     try:
@@ -215,6 +366,8 @@ def build_pool(now: Optional[datetime] = None, persist: bool = True) -> List[Dic
             conn, params=(since,))
         conn.close()
         if df.empty:
+            _record_run('empty_kline', True, '本地库区间内无数据（since=%s）' % since,
+                        fallback='热搜池')
             print('[候选池] 本地库区间内无数据')
             return []
         # 用户口径 2026-10-16：只做沪深主板、剔除 ST/*ST、市值≥35亿，再叠三条流动性/价位门槛
@@ -229,6 +382,9 @@ def build_pool(now: Optional[datetime] = None, persist: bool = True) -> List[Dic
         print(f'[候选池] 股票范围 {universe.describe_selectable()}：{before} → {n_scope} 只'
               f'（数据范围 {universe.eligible_count()} 只，同步与覆盖率仍按它算）')
         if df.empty:
+            _record_run('scope_empty', True,
+                        '选票范围过滤后一只都不剩（股票范围配置或名录缺失）',
+                        fallback='热搜池')
             print('[候选池] [警告] 过滤后一只都不剩（股票范围配置或名录缺失），本次不出池')
             return []
         df = df.sort_values(['symbol', 'date'])
@@ -271,8 +427,10 @@ def build_pool(now: Optional[datetime] = None, persist: bool = True) -> List[Dic
             _cps.fill_outcomes()
         except Exception as _e:
             print(f'[候选池影子] 记录/回填失败（不影响海选）: {type(_e).__name__}: {_e}')
+        _record_run('ok', False, '', pool_date=fresh['latest'], pool_size=len(pool))
         return pool
     except Exception as e:
+        _record_run('exception', True, '%s: %s' % (type(e).__name__, e), fallback='热搜池')
         print(f'[候选池] 海选异常（退回热搜池）: {type(e).__name__}: {e}')
         return []
 
@@ -304,19 +462,26 @@ def load_pool(limit: Optional[int] = None) -> List[Dict]:
         conn.execute(_DDL)
         latest = conn.execute('SELECT MAX(pool_date) FROM daily_candidate_pool').fetchone()[0]
         if not latest:
+            _record_load('pool_missing', True, '库里没有海选池记录', fallback='热搜池')
             return []
         try:
             age = (datetime.now() - datetime.strptime(latest, '%Y-%m-%d')).days
         except ValueError:
+            _record_load('pool_bad_date', True, '池日期无法解析：%s' % latest,
+                         fallback='热搜池')
             return []
         if age > 5:
+            _record_load('pool_expired', True, '最近一次海选是 %s（%s 天前）' % (latest, age),
+                         fallback='热搜池')
             print(f'[候选池] 最近一次海选是 {latest}（{age} 天前），视为过期不用')
             return []
         rows = conn.execute(
             'SELECT symbol, source, r20, rank_pct FROM daily_candidate_pool '
             'WHERE pool_date=? ORDER BY r20 DESC LIMIT ?', (latest, limit)).fetchall()
+        _record_load('ok', False, '', pool_date=latest, pool_size=len(rows), age_days=age)
         return [dict(r) for r in rows]
     except Exception as e:
+        _record_load('exception', True, '%s: %s' % (type(e).__name__, e), fallback='热搜池')
         print(f'[候选池] 读取失败: {e}')
         return []
     finally:

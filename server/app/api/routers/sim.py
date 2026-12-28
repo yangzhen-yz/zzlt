@@ -5,6 +5,24 @@ from ..routes_state import *
 
 router = APIRouter()
 
+@router.get("/api/portfolio/guard", tags=["持仓"])
+async def get_portfolio_guard(source: str = "sim", user: Dict = Depends(current_user)):
+    """组合层三件套体检（P1-③，只读）。
+
+    ① 总敞口硬上限 ② 同题材合并上限 ③ 组合回撤刹车。
+    **只报违规与建议，不下单、不减仓、不改推送**（影子纪律：先记录后裁决）。
+    source='sim' 读模拟盘，'real' 读实盘（实盘本地没有现金表 -> 敞口类闸门不可评）。
+    复查修正（2026-12-27）：原接口无鉴权且接受任意 user_id（source=real 可读他人持仓），
+    改为按当前登录用户查询，与同文件其余 5 个接口一致。
+    """
+    try:
+        from services.portfolio.portfolio_guard import load_guard_snapshot
+        plan = load_guard_snapshot(source=source, user_id=user.get('id'))
+        return {"success": True, "data": plan}
+    except Exception as e:
+        return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+
 @router.get("/api/sim/state", tags=["模拟交易"])
 async def sim_state_api(user: Dict = Depends(current_user)):
     """获取模拟账户 + 持仓 + 待执行建议 + 审计日志"""

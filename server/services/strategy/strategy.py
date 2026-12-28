@@ -484,8 +484,18 @@ def calc_stock_score_v2(data: Dict, weights: Dict = None, market_change: float =
     # 留痕，供 20 个交易日后按可成交净期望 + 最深回撤裁决。
     # 注意：alt_total 不含行业中性化后处理（industryAdjust 只改主链 total），对照时已知此口径差。
     _ZERO_SAMPLE_FACTORS = ('rps', 'fundamental', 'smart_money')
+    # P0-①（2026-12-27）RPS 门控：数据接上了，但**默认不计入总分**。
+    # 影子裁决未达线（44 个配对日：strong 日均超额差 -0.02pp/t=-0.06；
+    # strong+shrink +0.63pp/t=+1.45；仅 recommended 子样本 rps>=90 +2.00pp/t=+1.84 仍 <2），
+    # 判据线是“差≥0.30pp 且按日 t≥2”——没到就不许改线上推荐。
+    # 开关 STRATEGY_RPS_FACTOR_IN_SCORE=True 时 RPS 按权重 1.1 计入总分（**会改变推荐结果**）。
+    # 注意：factor_values['rps'] 始终是真实值（落库 + IC 评价用），与是否计入总分无关。
+    try:
+        from app.cfg_strategy import STRATEGY_RPS_FACTOR_IN_SCORE as _RPS_IN_SCORE
+    except Exception:
+        _RPS_IN_SCORE = False
     _zs_has_data = {
-        'rps': rps_value is not None,
+        'rps': (rps_value is not None) and bool(_RPS_IN_SCORE),
         'fundamental': fund_roe is not None and fund_yoy is not None,
         'smart_money': sm_info is not None,
     }
@@ -682,27 +692,132 @@ def apply_industry_neutralization(stocks: List[Dict], industry_map: Dict[str, st
             m['score']['total'] = max(0, min(100, t + adj))
 
 
-async def _get_next_day_change_from_kline(symbol: str, pred_date: str) -> Optional[float]:
-    """从K线数据获取预测日次日的涨跌幅
-    
-    2026-07-08 修复：历史补验原来用 fetch_stock_data 获取今天的实时涨跌，
-    而非预测日次日的涨跌。改用 get_kline_data 从K线中找到预测日次日的收盘价，
-    计算正确的涨跌幅。
-    
-    Args:
-        symbol: 股票代码 (如 sh603380)
-        pred_date: 预测日期 (如 2026-07-04)
-    
-    Returns:
-        次日涨跌幅(%)，如无法获取返回 None
+# ========== P0-②（2026-12-27）锚定交易日 + 次日取数口径 ==================
+# 三个帮子：
+#  1) 锚定交易日：非交易日（周六/节假日的手工批次）用的是
+#     **上一个交易日的收盘快照**，它们的“次日”实际是锚定交易日的下一个交易日。
+#     不归一的后果：同一批收盘预测会被当成三个（周五/周六/周日）截面日重复计入 IC。
+#  2) 停牌不编数：锚定日是交易日、但这票当天没有 bar（停牌/日K未同步）时，
+#     旧实现会退到“最后一根 ≤ 预测日”再取下一根，算出来的是**跨 2 日甚至跨 12 日**的涨跌，
+#     却被当成“次日涨跌”写进准确率、IC 与权重学习。
+#  3) 日期间隔上限：次日 bar 与锚定日隔开太久（长期停牌）不是“次日”。
+
+_ANCHOR_CACHE = {}
+
+
+def _is_trading_day_str(d: str) -> bool:
+    """是否 A 股交易日。交易日历只覆盖 2026 年，其余年份按工作日近似。"""
+    if not d:
+        return False
+    if d in _ANCHOR_CACHE:
+        return _ANCHOR_CACHE[d]
+    ok = False
+    try:
+        from services.data.trading_calendar import is_trading_day
+        ok = bool(is_trading_day(d))
+    except Exception:
+        _quiet_swallow('services.strategy.strategy', '<module>')
+        try:
+            from datetime import datetime as _dt
+            ok = _dt.strptime(str(d)[:10], '%Y-%m-%d').weekday() < 5
+        except Exception:
+            ok = False
+    _ANCHOR_CACHE[d] = ok
+    return ok
+
+
+def _predict_anchor_date(pred_date: str) -> str:
+    """预测日的“锚定交易日”：交易日就是它本身，非交易日向前找最近的交易日。"""
+    if not pred_date:
+        return pred_date
+    if _is_trading_day_str(pred_date):
+        return pred_date
+    try:
+        from datetime import datetime as _dt, timedelta as _td
+        d = _dt.strptime(str(pred_date)[:10], '%Y-%m-%d').date()
+        for i in range(1, 15):
+            cand = (d - _td(days=i)).isoformat()
+            if _is_trading_day_str(cand):
+                return cand
+    except Exception:
+        _quiet_swallow('services.strategy.strategy', '<module>')
+    return pred_date
+
+
+def _cal_gap_days(d1: str, d2: str) -> int:
+    """两个 'YYYY-MM-DD' 之间的自然日天数（d2 - d1）；解析失败返回 999（当“间隔过大”处理）。"""
+    try:
+        from datetime import datetime as _dt
+        a = _dt.strptime(str(d1)[:10], '%Y-%m-%d').date()
+        b = _dt.strptime(str(d2)[:10], '%Y-%m-%d').date()
+        return (b - a).days
+    except Exception:
+        return 999
+
+
+def _next_day_change_from_series(kline, pred_date: str):
+    """纯函数：从 K 线序列算“锚定交易日 → 次日”的涨跌幅。
+
+    返回 (value, reason)：
+      value 非 None → 涨跌幅(%)，reason 为 ''；
+      value 为 None → 取不到，原因：
+        'no_bar'    序列里连锚定日都没有；
+        'suspended' 锚定日是交易日但这票当天没有 bar（停牌 / 日K未同步）→ **不编数**；
+        'no_next'   次日 bar 还没进库（当天 15:20 核验的常态，留待补验）；
+        'gap'       次日 bar 与锚定日相隔超过上限（长期停牌，不是“次日”）。
     """
     try:
-        # 2026-11-23：优先读本地日K库（349 万行、已到当日），本地缺票或缺该
-        # 日期段才回退外部 get_kline_data。东财/腾讯熔断时整批补验不再全军覆没
-        # （11-03 退回的 166 条就卡在这里）。本地 K 线与腾讯 qfqday 同构
-        # ([date,open,close,high,low,volume])，下面按日期找"严格晚于预测日的第一根"
-        # 的逻辑不变——所以本地最新 bar 是今天时，预测日为今天仍返回 None，
-        # 不会拿当日 unfinished bar 冒充次日。外部失败也不再拖垮本地可读的票。
+        from app.cfg_strategy import STRATEGY_PREDICT_NEXT_GAP_MAX_DAYS as _GAP_MAX
+    except Exception:
+        _GAP_MAX = 10
+    anchor = _predict_anchor_date(pred_date)
+    base_idx = -1
+    for i, k in enumerate(kline):
+        if k[0] == anchor:
+            base_idx = i
+            break
+    if base_idx < 0:
+        for i, k in enumerate(kline):
+            if k[0] <= anchor:
+                base_idx = i
+            else:
+                break
+        if base_idx < 0:
+            return None, 'no_bar'
+        if kline[base_idx][0] != anchor and _is_trading_day_str(anchor):
+            # 锚定日是交易日、这票当天没有 bar → 停牌或日K未同步，不编跨日数
+            return None, 'suspended'
+    if base_idx + 1 >= len(kline):
+        return None, 'no_next'
+    nxt = kline[base_idx + 1]
+    try:
+        if _cal_gap_days(kline[base_idx][0], nxt[0]) > int(_GAP_MAX):
+            return None, 'gap'
+    except Exception:
+        _quiet_swallow('services.strategy.strategy', '<module>')
+    try:
+        base_close = float(kline[base_idx][2])
+        next_close = float(nxt[2])
+    except (TypeError, ValueError):
+        return None, 'no_bar'
+    if base_close <= 0:
+        return None, 'no_bar'
+    return round((next_close - base_close) / base_close * 100, 2), ''
+
+
+async def _get_next_day_change_from_kline(symbol: str, pred_date: str) -> Optional[float]:
+    """从K线数据获取预测日次日的涨跌幅（P0-② 2026-12-27 重写 bar 选取口径）
+
+    口径：
+      · 次日 ＝ **严格晚于锚定交易日的第一根 bar**；
+      · 锚定交易日 ＝ 预测日是交易日就用它，否则向前找最近的交易日（周六批 → 周五收盘批）；
+      · 预测日是交易日但该票当天没有 bar（停牌/日K未同步）→ 不编数，返回 None；
+      · 次日 bar 与锚定日间隔 > STRATEGY_PREDICT_NEXT_GAP_MAX_DAYS（默认 10 天，覆盖国庆长假）→ 长期停牌，返回 None。
+
+    返回 None 的含义是“这条暂时核不了”（调用方本来就会跳过），
+    **不再拿跨日涨跌冒充“次日”**。
+    """
+    try:
         kline = None
         if str(symbol).lower() == 'sh000001':
             # 2026-12-01：大盘历史序列改读 index_daily（本地缺预测日则回退外部）。
@@ -722,51 +837,34 @@ async def _get_next_day_change_from_kline(symbol: str, pred_date: str) -> Option
             except Exception as _le:
                 print(f'  [补验] 本地日K不可用，回退外部 {symbol}: '
                       f'{type(_le).__name__}: {_le}')
+                kline = None
         if not kline or len(kline) < 2:
             kline = await get_kline_data(symbol.lower())
         if not kline or len(kline) < 2:
             return None
         # 2026-11-23：本地只留最近 N 根，预测日可能早于最早一根。此时本地
-        # 算不出"次日"，必须回退外部拿更长历史，不能硬拿最早一根冒充。
+        # 算不出“次日”，必须回退外部拿更长历史，不能硬拿最早一根冒充。
         if kline and pred_date < kline[0][0]:
             kline = await get_kline_data(symbol.lower())
             if not kline or len(kline) < 2:
                 return None
-        # 在K线中找到预测日的位置
-        for i, k in enumerate(kline):
-            if k[0] == pred_date:
-                if i + 1 < len(kline):
-                    pred_close = float(k[2])
-                    next_close = float(kline[i + 1][2])
-                    if pred_close > 0:
-                        return round((next_close - pred_close) / pred_close * 100, 2)
-                break  # 找到预测日但没有次日数据（可能是今天）
-        # 预测日不在K线中（可能是非交易日生成的预测），找最近的前一个交易日
-        pred_date_dt = None
-        from datetime import datetime as _dt
-        try:
-            pred_date_dt = _dt.strptime(pred_date, '%Y-%m-%d').date()
-        except Exception:
-            return None
-        best_idx = -1
-        for i, k in enumerate(kline):
+
+        val, reason = _next_day_change_from_series(kline, pred_date)
+        if val is None and reason == 'suspended':
+            # 本地日K可能还没同步到锚定日（盘后同步在 18:15），再试一次外部源
             try:
-                kline_date = _dt.strptime(k[0], '%Y-%m-%d').date()
-                if kline_date <= pred_date_dt:
-                    best_idx = i
-                else:
-                    break
+                ext = await get_kline_data(symbol.lower())
             except Exception:
-                continue
-        if best_idx >= 0 and best_idx + 1 < len(kline):
-            pred_close = float(kline[best_idx][2])
-            next_close = float(kline[best_idx + 1][2])
-            if pred_close > 0:
-                return round((next_close - pred_close) / pred_close * 100, 2)
-        return None
+                ext = None
+            if ext and len(ext) >= 2:
+                val2, _r2 = _next_day_change_from_series(ext, pred_date)
+                if val2 is not None:
+                    val = val2
+        return val
     except Exception as e:
         print(f'  [补验] K线获取失败 {symbol}: {e}')
         return None
+
 
 
 def _rec_verify_use_kline() -> bool:
@@ -794,6 +892,118 @@ def _rec_verify_use_kline() -> bool:
     return bool(getattr(_cfg, 'REC_VERIFY_USE_KLINE', True))
 
 
+# ========== P0-②（2026-12-27）回测报告口径：按锚定交易日聚合 + 每次都刷新 ==========
+def _anchor_dedup_enabled() -> bool:
+    """是否按 (锚定交易日, symbol) 去重（cfg STRATEGY_PREDICT_ANCHOR_DEDUP，默认 True）。"""
+    try:
+        from app.cfg_strategy import STRATEGY_PREDICT_ANCHOR_DEDUP
+        return bool(STRATEGY_PREDICT_ANCHOR_DEDUP)
+    except Exception:
+        return True
+
+
+def _aggregate_report_rows(cursor, report_date: str) -> Dict:
+    """按锚定交易日聚合某日的已核验预测行（回测报告的唯一口径）。
+
+    用 COALESCE(anchor_date, predict_date) 而不是 predict_date：周六/周日批次是“周五收盘的预测”，
+    归到周五计数，不再同时算进周五、周六、周日三个截面日（重复计入 IC）。
+
+    复查修正（2026-12-27）：原来只按日期过滤、**没按 symbol 去重** —— 周末批次与周五那批
+    是同一份收盘预测，实测 2026-12-18 锚定日 18 行 / 16 只票（2 只票重复计 2 次），
+    与 IC 侧 dedupe_by_anchor 口径不一致。现在同一 (锚定日, symbol) 只保留 predict_date 最新的一行。
+    """
+    cursor.execute(
+        "SELECT * FROM strategy_predict_records "
+        "WHERE verified = 1 AND COALESCE(anchor_date, predict_date) = ?",
+        (report_date,))
+    rows = [dict(r) for r in cursor.fetchall()]
+    if _anchor_dedup_enabled() and rows:
+        try:
+            from services.strategy.factor_ic import dedupe_by_anchor
+            rows = dedupe_by_anchor(rows)
+        except Exception:
+            _quiet_swallow('services.strategy.strategy', '_aggregate_report_rows')
+    correct = sum(1 for r in rows if r['is_correct'] == 1)
+    bull_rows = [r for r in rows if r['predict_direction'] == 'bull']
+    bear_rows = [r for r in rows if r['predict_direction'] == 'bear']
+    bull_correct = sum(1 for r in bull_rows if r['is_correct'] == 1)
+    bear_correct = sum(1 for r in bear_rows if r['is_correct'] == 1)
+    bull_misjudge = []
+    bear_misjudge = []
+    for r in rows:
+        if r['is_correct'] == 1:
+            continue
+        item = {
+            'symbol': r['symbol'],
+            'name': r['name'],
+            'score': r['score'],
+            'predict_change': float(r['change_percent']),
+            'actual_change': float(r['actual_change']),
+            'outer_ratio': float(r['outer_ratio']),
+            'volume_ratio': float(r['volume_ratio']),
+            'weibi': float(r['weibi']),
+        }
+        if r['predict_direction'] == 'bull':
+            bull_misjudge.append(item)
+        else:
+            bear_misjudge.append(item)
+    return {
+        'rows': rows,
+        'total': len(rows),
+        'correct': correct,
+        'accuracy': round(correct / len(rows) * 100, 2) if rows else 0,
+        'bull_total': len(bull_rows),
+        'bull_accuracy': round(bull_correct / len(bull_rows) * 100, 2) if bull_rows else 0,
+        'bear_total': len(bear_rows),
+        'bear_accuracy': round(bear_correct / len(bear_rows) * 100, 2) if bear_rows else 0,
+        'bull_misjudge': bull_misjudge,
+        'bear_misjudge': bear_misjudge,
+    }
+
+
+def _write_backtest_report(cursor, conn, report_date: str, market_change: float,
+                            misjudge_analysis, weight_adjustments) -> Dict:
+    """写/刷 strategy_backtest_reports（幂等：同一天反复调用 = 刷新成最新口径）。"""
+    agg = _aggregate_report_rows(cursor, report_date)
+    import json as _json
+    _wa = (weight_adjustments if isinstance(weight_adjustments, str)
+           else _json.dumps(weight_adjustments or [], ensure_ascii=False))
+    _sql = ("INSERT OR REPLACE INTO strategy_backtest_reports "
+            "(backtest_date, market_change, total_predictions, correct_count, accuracy, "
+            "bull_accuracy, bear_accuracy, bull_misjudge_count, bear_misjudge_count, "
+            "misjudge_analysis, weight_adjustments) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+    cursor.execute(
+        _sql,
+        (report_date, market_change, agg['total'], agg['correct'], agg['accuracy'],
+         agg['bull_accuracy'], agg['bear_accuracy'],
+         len(agg['bull_misjudge']), len(agg['bear_misjudge']),
+         _json.dumps(misjudge_analysis, ensure_ascii=False), _wa))
+    conn.commit()
+    return agg
+
+
+def backfill_anchor_dates(cursor) -> int:
+    """把已有行的 anchor_date 补齐（幂等）。
+
+    历史行里的非交易日批次（周六/周日手工运行）原本没有 anchor_date，
+    补齐后评价口径（报告/IC）就能把它们归到锚定交易日，不再重复计数。
+    """
+    cursor.execute('SELECT DISTINCT predict_date FROM strategy_predict_records WHERE anchor_date IS NULL')
+    dates = [r['predict_date'] for r in cursor.fetchall()]
+    if not dates:
+        return 0
+    n = 0
+    for d in dates:
+        cursor.execute(
+            'UPDATE strategy_predict_records SET anchor_date = ? '
+            'WHERE predict_date = ? AND anchor_date IS NULL',
+            (_predict_anchor_date(d), d))
+        n += 1
+    return n
+
+
+
 async def backtest_yesterday_predictions() -> Dict:
     """回溯验证未验证的预测，计算准确率，调整权重
     
@@ -815,6 +1025,15 @@ async def backtest_yesterday_predictions() -> Dict:
 
         conn = get_db_conn(wait_for_lock=True)
         cursor = conn.cursor()
+
+        # P0-②（2026-12-27）：把历史行的 anchor_date 补齐（幂等）——
+        # 非交易日批次（周六/周日手工运行）归到锚定交易日，
+        # 评价口径（报告/IC）才有统一的“锚定交易日”。
+        _anchored = backfill_anchor_dates(cursor)
+        if _anchored:
+            conn.commit()
+            print(f'[回测] 补齐 {_anchored} 个日期的 anchor_date'
+                  f'（非交易日批次归到锚定交易日）')
 
         # 先补验所有历史未验证的预测（非今日）
         from datetime import datetime as _dt
@@ -852,9 +1071,11 @@ async def backtest_yesterday_predictions() -> Dict:
                     is_correct = pred['predict_direction'] == actual_dir
                     cursor.execute(
                         '''UPDATE strategy_predict_records
-                           SET verified=1, actual_change=?, actual_direction=?, is_correct=?
+                           SET verified=1, actual_change=?, actual_direction=?, is_correct=?,
+                               anchor_date=?
                            WHERE predict_date=? AND symbol=?''',
-                        (actual_change, actual_dir, 1 if is_correct else 0, ud, pred['symbol'])
+                        (actual_change, actual_dir, 1 if is_correct else 0,
+                         _predict_anchor_date(ud), ud, pred['symbol'])
                     )
                     # 锁外等待（2026-11-03）：写完这条立刻提交，把 WAL 写锁交还出去。
                     # 原来整个补验循环共用一个事务：第一条 UPDATE 起就一直持锁，而循环里
@@ -869,96 +1090,66 @@ async def backtest_yesterday_predictions() -> Dict:
                     continue
             
             if is_weekend:
-                # 周末不生成回测报告
-                print(f'[回测] 跳过周末日期 {ud}（不生成回测报告）')
-                continue
-            
-            # 为补验日期生成回测报告（如果不存在）
-            cursor.execute(
-                'SELECT id FROM strategy_backtest_reports WHERE backtest_date = ?', (ud,)
-            )
-            if not cursor.fetchone():
-                cursor.execute(
-                    'SELECT * FROM strategy_predict_records WHERE predict_date = ? AND verified = 1', (ud,)
-                )
-                all_verified = cursor.fetchall()
-                if all_verified:
-                    correct = sum(1 for r in all_verified if r['is_correct'] == 1)
-                    # 统计看涨/看跌误判
-                    bull_misjudge = []
-                    bear_misjudge = []
-                    for r in all_verified:
-                        if r['is_correct'] == 1:
-                            continue
-                        item = {
-                            'symbol': r['symbol'],
-                            'name': r['name'],
-                            'score': r['score'],
-                            'predict_change': float(r['change_percent']),
-                            'actual_change': float(r['actual_change']),
-                            'outer_ratio': float(r['outer_ratio']),
-                            'volume_ratio': float(r['volume_ratio']),
-                            'weibi': float(r['weibi']),
-                        }
-                        if r['predict_direction'] == 'bull':
-                            bull_misjudge.append(item)
-                        else:
-                            bear_misjudge.append(item)
-                    # 调用分析函数生成误判分析
-                    # 2026-07-08 修复：用K线获取补验日次日的大盘涨跌，而非今天的实时数据
-                    ud_market_change = 0.0
-                    try:
-                        idx_change = await _get_next_day_change_from_kline('sh000001', ud)
-                        if idx_change is not None:
-                            ud_market_change = idx_change
-                    except Exception:
-                        _quiet_swallow('services.strategy.strategy', '<module>')
-                    weights_bk = load_strategy_factor_weights()
-                    misjudge_analysis = await _analyze_misjudgments(bull_misjudge, bear_misjudge, ud_market_change, weights_bk)
-                    import json
-                    cursor.execute(
-                        '''INSERT OR REPLACE INTO strategy_backtest_reports
-                           (backtest_date, market_change, total_predictions, correct_count, accuracy,
-                            bull_accuracy, bear_accuracy, bull_misjudge_count, bear_misjudge_count,
-                            misjudge_analysis, weight_adjustments)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
-                        (ud, ud_market_change, len(all_verified), correct,
-                         round(correct / len(all_verified) * 100, 2) if all_verified else 0,
-                         round(sum(1 for r in all_verified if r['predict_direction'] == 'bull' and r['is_correct'] == 1) / max(1, sum(1 for r in all_verified if r['predict_direction'] == 'bull')) * 100, 2),
-                         round(sum(1 for r in all_verified if r['predict_direction'] == 'bear' and r['is_correct'] == 1) / max(1, sum(1 for r in all_verified if r['predict_direction'] == 'bear')) * 100, 2),
-                         len(bull_misjudge), len(bear_misjudge),
-                         json.dumps(misjudge_analysis, ensure_ascii=False),
-                         json.dumps([], ensure_ascii=False))
-                    )
-                    # 报告也即写即提交，把锁交还出去；理由见上面补验 UPDATE 处的注释
-                    conn.commit()
+                # 周末不单独生成回测报告（P0-②：周末批次的行归到锚定交易日那份）
+                print(f'[回测] 跳过周末日期 {ud}（不单独生成回测报告，行归到锚定交易日）')
+
+            # 为补验日期生成/刷新回测报告
+            # P0-②（2026-12-27）：报告必须**刷新**，不能只在“不存在时”建。
+            # 旧逻辑的坑：报告是在“次日 bar 还没进库”那一刻建的（那一刻一行都核验不了，
+            # 于是 total_predictions=0）；等数据到齐后补验把行核验了，报告却因为“已存在”再也不更新 →
+            # 实测 2026-11-24~12-24 连续 27 份报告恒为 0/accuracy=0，而同日期已核验行有 4~41 条。
+            report_date = _predict_anchor_date(ud)
+            agg = _aggregate_report_rows(cursor, report_date)
+            if agg['total']:
+                # 调用分析函数生成误判分析
+                # 2026-07-08 修复：用K线获取补验日次日的大盘涨跌，而非今天的实时数据
+                ud_market_change = 0.0
+                try:
+                    idx_change = await _get_next_day_change_from_kline('sh000001', ud)
+                    if idx_change is not None:
+                        ud_market_change = idx_change
+                except Exception:
+                    _quiet_swallow('services.strategy.strategy', '<module>')
+                weights_bk = load_strategy_factor_weights()
+                misjudge_analysis = await _analyze_misjudgments(agg['bull_misjudge'],
+                                                                agg['bear_misjudge'],
+                                                                ud_market_change, weights_bk)
+                _write_backtest_report(cursor, conn, report_date, ud_market_change,
+                                       misjudge_analysis, [])
         
         if backfilled_count > 0:
             print(f'[回测] 补验了 {backfilled_count} 条历史未验证预测（日期：{", ".join(unverified_dates)}）')
             conn.commit()
 
-        # 获取最近交易日未验证的预测
+        # 获取最近交易日（按锚定交易日）未验证的预测
+        # 复查修正（2026-12-27）：原来按 predict_date = yesterday 取，周末批次（周六/周日跑的，
+        # 锚定到周五）会漏掉；现在统一按 COALESCE(anchor_date, predict_date) 取。
+        _anchor_today = _predict_anchor_date(yesterday)
         cursor.execute(
-            'SELECT * FROM strategy_predict_records WHERE predict_date = ? AND verified = 0',
-            (yesterday,)
+            'SELECT * FROM strategy_predict_records '
+            'WHERE COALESCE(anchor_date, predict_date) = ? AND verified = 0',
+            (_anchor_today,)
         )
         predictions = cursor.fetchall()
 
         if not predictions:
-            # 没有未验证的预测，检查是否已有回测报告
+            # 没有未验证的预测：
+            # P0-②（2026-12-27）不再直接 return——旧逻辑在这里直接返回，
+            # 那会让“建在数据到齐之前的 0 报告”永远刷不回来。
+            # 现在统一走下面的“按锚定交易日的全部已核验行聚合”口径。
             cursor.execute(
                 'SELECT id FROM strategy_backtest_reports WHERE backtest_date = ?',
-                (yesterday,)
+                (_anchor_today,)
             )
             existing = cursor.fetchone()
             if existing:
-                conn.close()
-                return {'date': yesterday, 'message': '回测报告已存在', 'backfilled': backfilled_count}
-            
-            # 没有回测报告但预测已验证，从已验证预测生成报告
+                print(f'[回测] {_anchor_today} 无待验证预测，按已核验行刷新报告')
+
+            # 从已验证预测继续（同样按锚定交易日取，含周末批次）
             cursor.execute(
-                'SELECT * FROM strategy_predict_records WHERE predict_date = ? AND verified = 1',
-                (yesterday,)
+                'SELECT * FROM strategy_predict_records '
+                'WHERE COALESCE(anchor_date, predict_date) = ? AND verified = 1',
+                (_anchor_today,)
             )
             predictions = cursor.fetchall()
             if not predictions:
@@ -1035,6 +1226,9 @@ async def backtest_yesterday_predictions() -> Dict:
         for pred in predictions:
             symbol = pred['symbol']
             predict_dir = pred['predict_direction']
+            # 复查修正（2026-12-27）：predictions 现在按锚定交易日取，行自身的 predict_date
+            # 可能是周末批次（与 yesterday 不同）→ 取次日与 UPDATE 必须用行自己的 predict_date。
+            _row_pd = pred['predict_date'] or yesterday
             
             if pred['verified'] and pred['actual_change'] is not None:
                 actual_change = float(pred['actual_change'])
@@ -1046,7 +1240,7 @@ async def backtest_yesterday_predictions() -> Dict:
                     # 取不到就**不写**，留给下一轮或补验——绝不拿"当天/盘中快照"冒充次日收盘。
                     # 代价：这里恢复成逐只 await（每只命中当天 kline_cache，日预测 ≤29 条），
                     # 换掉的是 2026-07-02 那次为省请求做的批量实时行情。
-                    actual_change = await _get_next_day_change_from_kline(symbol, yesterday)
+                    actual_change = await _get_next_day_change_from_kline(symbol, _row_pd)
                     if actual_change is None or actual_change == 0:
                         continue
                 else:
@@ -1061,9 +1255,11 @@ async def backtest_yesterday_predictions() -> Dict:
 
                 cursor.execute(
                     '''UPDATE strategy_predict_records
-                       SET verified=1, actual_change=?, actual_direction=?, is_correct=?
+                       SET verified=1, actual_change=?, actual_direction=?, is_correct=?,
+                           anchor_date=?
                        WHERE predict_date=? AND symbol=?''',
-                    (actual_change, actual_dir, 1 if is_correct else 0, yesterday, symbol)
+                    (actual_change, actual_dir, 1 if is_correct else 0,
+                     _predict_anchor_date(_row_pd), _row_pd, symbol)
                 )
                 # 同上：修①（2026-11-03）之后这里也变成逐只 await K 线，写完即提交，
                 # 别让日预测这 ≤29 条全部压在同一个持锁事务里
@@ -1092,12 +1288,28 @@ async def backtest_yesterday_predictions() -> Dict:
         weights = load_strategy_factor_weights()
         weight_adjustments = _adjust_weights(predictions, weights, cursor)
 
+        # P1-④（2026-12-27）：权重学习影子——**滞后一天 A/B 对照**。
+        # 训练集只用 anchor_date 严格早于本次锚定日的行（不含当天），评估集就是本次锚定日的行；
+        # 同一批行分别用「表里现权重」和「滞后一天学出的候选权重」各打一次分，比方向命中率。
+        # **只写影子表 strategy_weight_learning_shadow，绝不碰 strategy_factor_weights**。
+        try:
+            from services.strategy.weight_shadow import (lag1_compare as _ws_cmp,
+                                                      load_rows as _ws_rows,
+                                                      write_shadow as _ws_write)
+            _ws_frozen = load_strategy_factor_weights()
+            _ws_res = _ws_cmp(_ws_rows(days=60), _predict_anchor_date(yesterday), _ws_frozen)
+            if _ws_res.get('factors'):
+                _ws_n = _ws_write(conn, _ws_res)
+                print(f'[回测][权重影子] 滞后一天对照：{_ws_res["note"]}（落 {_ws_n} 行）')
+        except Exception:
+            _quiet_swallow('services.strategy.strategy', 'weight_shadow')
+
         # 保存更新后的权重
-        # 2026-10-14：权重 bug 修好后，学习回路默认先"影子运行"——
-        # 调整明细照样算、照样写进回测报告供对照，但不落 strategy_factor_weights，
-        # 因为线上评分此刻仍冻结在 2026-09-04 的权重上；直接放开会让"今天胜率变了"
-        # 再次无法归因（行情 or 权重漂移）。确认要放开把
-        # config.FACTOR_WEIGHT_LEARNING_ENABLED 改成 True 即可。
+        # 2026-11-24 用户拍板翻 True（cfg_strategy.py:398）：**权重学习现在是开着的**，
+        # auto_optimizer 持续改写线上 13 因子权重（最近一次 2026-12-25 15:20:06）。
+        # 下面这个分支保留：关掉时只算调整明细、写进回测报告供对照，不落库。
+        # P1-④（2026-12-27）新增**滞后一天 A/B 影子对照**（weight_shadow.py），
+        # 用来量"开着到底有没有用"，只写影子表，不改变这个开关。
         if FACTOR_WEIGHT_LEARNING_ENABLED:
             save_strategy_factor_weights(weights)
         else:
@@ -1107,30 +1319,64 @@ async def backtest_yesterday_predictions() -> Dict:
             print(f'[回测] 权重学习=影子：{_moved}/{len(weight_adjustments)} 个因子本应调整，'
                   f'未写入 strategy_factor_weights（FACTOR_WEIGHT_LEARNING_ENABLED=False）')
 
-        # 生成误判分析
-        misjudge_analysis = await _analyze_misjudgments(bull_misjudge, [], market_change, weights)
+        # P0-②（2026-12-27）：报告口径改成“该锚定交易日的全部已核验行”，
+        # 不再是“本次循环核了几条”，并且**每次都刷新**（INSERT OR REPLACE）。
+        # 旧口径的坑：报告是在“次日 bar 还没进库”那一刻写的（那一刻一行都核不了 → total=0），
+        # 数据到齐后补验把行核验了，报告却因为“已存在”再也不更新 →
+        # 实测 2026-11-24~12-24 连续 27 份报告恒为 0/accuracy=0，而同日期已核验行有 4~41 条。
+        report_date = _predict_anchor_date(yesterday)
+        agg = _aggregate_report_rows(cursor, report_date)
+        verified_count = agg['total']
+        correct_count = agg['correct']
+        accuracy = agg['accuracy']
+        bull_accuracy = agg['bull_accuracy']
+        bear_accuracy = agg['bear_accuracy']
+        bull_misjudge = agg['bull_misjudge']
+        bear_misjudge = agg['bear_misjudge']
 
-        # 计算准确率
-        # 2026-07-08 修复：分母使用 verified_count（实际验证数），不再使用 total_count（含跳过记录）
-        accuracy = round(correct_count / verified_count * 100, 2) if verified_count > 0 else 0
-        bull_accuracy = round(bull_correct / bull_total * 100, 2) if bull_total > 0 else 0
-        # 2026-07-14 修复：补全 bear_accuracy 计算（之前硬编码 0，导致 scheduler 访问 result['bear_accuracy'] KeyError）
-        bear_accuracy = round(bear_correct / bear_total * 100, 2) if bear_total > 0 else 0
+        # 生成误判分析（与报告同一套聚合口径）
+        misjudge_analysis = await _analyze_misjudgments(bull_misjudge, bear_misjudge,
+                                                        market_change, weights)
 
-        # 保存回测报告
-        import json
-        cursor.execute(
-            '''INSERT OR REPLACE INTO strategy_backtest_reports
-               (backtest_date, market_change, total_predictions, correct_count, accuracy,
-                bull_accuracy, bear_accuracy, bull_misjudge_count, bear_misjudge_count,
-                misjudge_analysis, weight_adjustments)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
-            (yesterday, market_change, verified_count, correct_count, accuracy,
-             bull_accuracy, bear_accuracy, len(bull_misjudge), len(bear_misjudge),
-             json.dumps(misjudge_analysis, ensure_ascii=False),
-             json.dumps(weight_adjustments, ensure_ascii=False))
-        )
-        conn.commit()
+        # 保存回测报告（同一天反复调用 = 刷新成最新口径）
+        _write_backtest_report(cursor, conn, report_date, market_change,
+                               misjudge_analysis, weight_adjustments)
+
+        # P0-②：补刷历史报告——两类都要重算（幂等，改完不再命中）：
+        #  ① 报告建在数据到齐之前（total_predictions=0，补验后没人回刷）；
+        #  ② 口径升级后与现存行对不上（按锚定交易日聚合 + 按 symbol 去重，实测 12-18 报告
+        #     18 行 vs 去重后 16 只票；旧口径下周末批次与周五批次被重复计数）。
+        try:
+            cursor.execute(
+                "SELECT backtest_date, total_predictions, weight_adjustments "
+                "FROM strategy_backtest_reports ORDER BY backtest_date")
+            all_reports = cursor.fetchall()[:300]
+        except Exception:
+            all_reports = []
+        repaired = 0
+        for zr in all_reports:
+            zd = zr['backtest_date']
+            z_agg = _aggregate_report_rows(cursor, zd)
+            if not z_agg['total']:
+                continue
+            if int(zr['total_predictions'] or 0) == int(z_agg['total']):
+                continue
+            z_mkt = 0.0
+            try:
+                z_idx = await _get_next_day_change_from_kline('sh000001', zd)
+                if z_idx is not None:
+                    z_mkt = z_idx
+            except Exception:
+                _quiet_swallow('services.strategy.strategy', '<module>')
+            z_mj = await _analyze_misjudgments(z_agg['bull_misjudge'], z_agg['bear_misjudge'],
+                                               z_mkt, load_strategy_factor_weights())
+            _write_backtest_report(cursor, conn, zd, z_mkt, z_mj,
+                                   zr['weight_adjustments'] or '[]')
+            repaired += 1
+        if repaired:
+            print(f'[回测] 补刷历史报告 {repaired} 份'
+                  f'（原报告建在次日 bar 到库之前，或与锚定日去重口径不一致）')
+
         conn.close()
 
         return {
@@ -1175,8 +1421,8 @@ def _adjust_weights(predictions: List[Dict], weights: Dict, cursor) -> List[Dict
     ic_error = ''
     try:
         cursor.execute(
-            f'''SELECT predict_date, predict_direction, actual_change, is_correct, market_change,
-                        {', '.join(FACTOR_COLUMNS)}
+            f'''SELECT predict_date, anchor_date, symbol, predict_direction, actual_change, is_correct,
+                        market_change, {', '.join(FACTOR_COLUMNS)}
            FROM strategy_predict_records
            WHERE verified = 1 AND predict_date >= date('now', '-30 days')
            ORDER BY predict_date DESC LIMIT {STRATEGY_BACKTEST_PREDICTION_LIMIT}'''
@@ -1186,12 +1432,22 @@ def _adjust_weights(predictions: List[Dict], weights: Dict, cursor) -> List[Dict
         # IC 引擎上线当天起，这里每天都抛 AttributeError，异常一路冒泡到
         # backtest_yesterday_predictions 的外层 try，导致：
         #   ① 回测报告 INSERT 永远跑不到（strategy_backtest_reports 只剩零星几天）；
-        #   ② save_strategy_factor_weights 永远跑不到，**因子权重冻结在 2026-09-04 15:20:12**；
+        #   ② save_strategy_factor_weights 曾经跑不到（**注：11-24 起该开关已被用户打开**，
+        #      现在权重是活的、会持续被改写；这条注释留作那次事故的证据）；
         #   ③ 连"IC 样本不足回退 legacy 区分度"这条兜底路径都没机会执行。
         # 下面再把 IC 计算单独包一层 try：一个可选子步骤不该废掉整条回测。
         rows = [dict(r) for r in cursor.fetchall()]
     except Exception:
         rows = []
+
+    # P0-②：按 (锚定交易日, symbol) 去重——周末批次与周五那批是同一份收盘预测，
+    # 不去重会把它们当成两个截面日重复计入 IC（样本虚高、截面变薄）。
+    if _anchor_dedup_enabled():
+        try:
+            from services.strategy.factor_ic import dedupe_by_anchor
+            rows = dedupe_by_anchor(rows)
+        except Exception:
+            _quiet_swallow('services.strategy.strategy', '_adjust_weights')
 
     # ---- 主路径：IC/IC_IR 引擎 ----
     try:

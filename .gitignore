@@ -26,12 +26,17 @@ server/logs/
 Thumbs.db
 .workbuddy/
 
+# 本地 AI 会话数据（WorkBuddy 工作区记忆，非项目代码）
+.workbuddy-ai/
+
 # 数据库备份与本地截图验证产物，不入库
 *.db.bak_*
 screenshot_*.png
 screenshots/
 # 买法矩阵重跑的输出（可复现的分析产物，不是代码；跑一次几分钟，没必要进版本库）
 server/analysis_out/
+# 根目录临时分析输出（历史遗留 88 个探针/截图已于 2026-12-28 归入 server/analysis_out/root_analysis_out_20261228/）
+/analysis_out/
 
 # ---------- 本地开发辅助与运行时状态（2026-10-17 清理，一律不入库）----------
 # .idea/ 是 IDE 状态；shot_internal.py 里写着公司内网地址；

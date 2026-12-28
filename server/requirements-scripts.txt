@@ -1,0 +1,15 @@
+# 仅离线分析 / 自测脚本用的依赖，**运行时不需要**。
+#
+# 为什么要拆开：server/requirements.txt 是"装完就能跑服务"的最小集合，
+# 运行时服务代码（server/services/、server/app/、server/core/）**零 import numpy / psutil**
+# （12-25 全仓实测：numpy 只出现在 server/scripts/ 的 6 个离线脚本里，
+#  psutil 只出现在 server/scripts/sync_progress.py 用来看 backfill_kline 进程）。
+# 把它们塞进运行时依赖，只会让每个部署环境多背两个大包、还让人以为服务需要它们。
+#
+# 装法（在仓库根或 server/ 下均可）：
+#   pip install -r server/requirements-scripts.txt
+#
+# 注意：pandas 会**间接带上 numpy**（运行时依赖里有 pandas），
+# 所以离线脚本要 numpy 时通常已经就位；这里显式声明是为了让离线脚本的依赖可复现。
+numpy>=1.26.0
+psutil>=5.9.0

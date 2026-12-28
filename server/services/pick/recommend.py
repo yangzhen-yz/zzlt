@@ -2,7 +2,8 @@
 import asyncio, json, re, requests, threading, time
 from typing import List, Dict, Optional
 from datetime import datetime
-from app.config import (QUERY_DAILY_RECOMMENDATIONS_LIMIT, STRATEGY_INDUSTRY_NEUTRALIZATION_ENABLED, EASTMONEY_HOT_LIST_API, TREND_LIMIT_UP_THRESHOLD, RECOMMEND_INTRADAY_FILTER_ENABLED, RECOMMEND_LIMIT_UP_PCT, RECOMMEND_BOARD_BREAK_DRAWDOWN, RECOMMEND_MAX_DRAWDOWN_FROM_HIGH, BUY_TIMING_TAIL_AMPLITUDE_MIN, BUY_TIMING_TAIL_DRAWDOWN_MIN, BUY_TIMING_HIGH_CHASE_CHANGE_MIN, RECOMMEND_LOSER_LOOKBACK_DAYS, RECOMMEND_LOSER_LOSS_THRESHOLD, RECOMMEND_EXEC_HINT_ENABLED, RECOMMEND_EXEC_HINT, BUY_SELL_POSITION_LOW_GATE, BUY_SELL_POSITION_MIDLOW_GATE, BUY_SELL_POSITION_HIGH_GATE, BUY_SELL_TARGET_POSITION_LOW_MULT, BUY_SELL_TARGET_POSITION_MIDLOW_MULT, BUY_SELL_TARGET_POSITION_HIGH_MULT, BUY_SELL_TARGET_SCORE_HIGH_MULT, BUY_SELL_TARGET_SCORE_LOW_MULT, BUY_SELL_MAX_TARGET_PCT, RECOMMEND_CYCLE_SCHEDULE_ENABLED, RECOMMEND_MIN_SCORE_BASE, CYCLE_MAX_RECOMMEND, CYCLE_ALLOW_EMPTY, CYCLE_EXTREME_HOT_LIMIT_UPS, CYCLE_EXTREME_HOT_MAINLINE_STALE_SEC, RECOMMEND_MARKET_VETO_ENABLED)
+from app.config import (QUERY_DAILY_RECOMMENDATIONS_LIMIT, STRATEGY_INDUSTRY_NEUTRALIZATION_ENABLED, EASTMONEY_HOT_LIST_API, TREND_LIMIT_UP_THRESHOLD,
+                          RECOMMEND_CALIBRATION_ENABLED, RECOMMEND_INTRADAY_FILTER_ENABLED, RECOMMEND_LIMIT_UP_PCT, RECOMMEND_BOARD_BREAK_DRAWDOWN, RECOMMEND_MAX_DRAWDOWN_FROM_HIGH, BUY_TIMING_TAIL_AMPLITUDE_MIN, BUY_TIMING_TAIL_DRAWDOWN_MIN, BUY_TIMING_HIGH_CHASE_CHANGE_MIN, RECOMMEND_LOSER_LOOKBACK_DAYS, RECOMMEND_LOSER_LOSS_THRESHOLD, RECOMMEND_EXEC_HINT_ENABLED, RECOMMEND_EXEC_HINT, BUY_SELL_POSITION_LOW_GATE, BUY_SELL_POSITION_MIDLOW_GATE, BUY_SELL_POSITION_HIGH_GATE, BUY_SELL_TARGET_POSITION_LOW_MULT, BUY_SELL_TARGET_POSITION_MIDLOW_MULT, BUY_SELL_TARGET_POSITION_HIGH_MULT, BUY_SELL_TARGET_SCORE_HIGH_MULT, BUY_SELL_TARGET_SCORE_LOW_MULT, BUY_SELL_MAX_TARGET_PCT, RECOMMEND_CYCLE_SCHEDULE_ENABLED, RECOMMEND_MIN_SCORE_BASE, CYCLE_MAX_RECOMMEND, CYCLE_ALLOW_EMPTY, CYCLE_EXTREME_HOT_LIMIT_UPS, CYCLE_EXTREME_HOT_MAINLINE_STALE_SEC, RECOMMEND_MARKET_VETO_ENABLED)
 from db.database import (load_daily_recommendations, save_daily_recommendations, load_hot_stock_buttons, load_trend_scan_results, load_stock_concept_tags, save_stock_industry)
 from services.data.stock import fetch_stock_data, fetch_with_retry, parse_tencent_batch_data
 from services.strategy.strategy import calc_stock_score_v2, apply_industry_neutralization
@@ -1524,6 +1525,18 @@ async def auto_generate_recommendations_task(source: str = 'manual'):
         except Exception as _we:
             print(f'[智能推荐] 权重表预取失败（退回逐票读取）: {_we}')
             rec_weights = None
+        # P0-①（2026-12-27）把真实 RPS 接进主链。
+        # 原因：这里原本**没传 rps_data**，第 11 因子 RPS 恒为 no_data（数据是断的，
+        # 不是“没有”：rps_cache period=120 本身是新鲜的，12-25 18:15 刷过 3048 只）。
+        # 但 RPS 默认**不计入总分**（cfg STRATEGY_RPS_FACTOR_IN_SCORE=False）：影子裁决未达线（44 个配对日，
+        # strong 日均超额差 -0.02pp/t=-0.06；strong+shrink +0.63pp/t=+1.45）。接线的目的是让真实值进 factor_values
+        # → 落库 → IC 可评价，为将来“要不要给它权重”攒证据，而不是直接改推荐。
+        try:
+            from services.strategy.rps import get_rps_map
+            _rec_rps_map = await get_rps_map()
+        except Exception as _re:
+            _rec_rps_map = {}
+            print(f'[智能推荐] RPS 读取失败（该因子按无数据处理）: {type(_re).__name__}: {_re}')
         for stock in all_results:
             sym = stock.get('symbol', '').lower()
             # 近期增发标签：placement_map 的 key 为 6 位纯代码
@@ -1542,10 +1555,14 @@ async def auto_generate_recommendations_task(source: str = 'manual'):
             val = val_map.get(sym)
             sm_data = {'on_board': True, 'net_amt': (sm or {}).get('net_amt', 0),
                        'appearances': (sm or {}).get('appearances', 0)} if sm else None
+            _rps_val = _rec_rps_map.get(sym) if _rec_rps_map else None
+            if _rps_val is None and sym:
+                _rps_val = _rec_rps_map.get(sym[-6:])   # rps_cache 存的是裸 6 位代码
             stock['score'] = calc_stock_score_v2(stock, weights=rec_weights,
                                                  market_change=market_change,
                                                  trend_result=trend, fund_flow_data=ff,
                                                  holder_data=hd,
+                                                 rps_data=({'rps': _rps_val} if _rps_val is not None else None),
                                                  fundamental_data=fd, smart_money_data=sm_data)
             # P2a/P2c: 风控止损 + 估值分位（纯函数，无额外 IO）
             _holder_ratio = (hd or {}).get('total_num_ratio')
@@ -2125,6 +2142,16 @@ async def auto_generate_recommendations_task(source: str = 'manual'):
                 'placement_info': r.get('placement_info'),
                 'reason': reason,
             })
+
+        # P1-①（2026-12-27）：分数→胜率校准（**纯解释性**）。
+        # 给每条推荐挂 calibBucket / calibWinRate / calibN：该分数段的历史胜率与样本量。
+        # 不改 score、不改排序、不改门槛、不下单；读不到数据就不挂字段（缺字段=没数据，不编 0）。
+        if RECOMMEND_CALIBRATION_ENABLED:
+            try:
+                from services.strategy.calibration import enrich_items as _cal_enrich
+                _cal_enrich(rec_items)
+            except Exception:
+                _quiet_swallow('services.pick.recommend', 'calibration_enrich')
 
         # 模式标签（2026-10-18，P2-2）：把买法矩阵的 verdict 机械映射成 dixi/daban/chaodi/…，
         # 复盘第一次有"按模式"这个维度（以前只有"按日期"，回答不了"哪种模式值得加码"）。
