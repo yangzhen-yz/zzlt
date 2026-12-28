@@ -124,7 +124,9 @@ def _in_active_pools(symbol: str) -> Dict:
 # 背景：yz 账户的吉华集团当日从 +5.3% 砸到 -5.3%（自高点回落 10.1%、现价在均价线下方 4%），
 # 但因为没跌破"成本 -5%"那条止损线，diagnose_position 一路落到 watch 分支；
 # 而行动台只收 stop_loss / reduce / take_profit —— 于是一只把全天利润吐光的票在系统里一声不响。
-# recommend 侧其实早就算着 big_drawdown（回落≥8%），但那个只用来"不推荐买入"，从没接到持仓侧。
+# recommend 侧其实早就算着 big_drawdown（回落≥8%），但那个只用来"不推荐买入"。
+# 2026-12-27（P0-⑥）注释更正：当时"从没接到持仓侧"已不成立——
+# 下面的 calc_giveback（2026-10-14 接的）就是那条接线，现在会以 giveback 动作推出。
 GIVEBACK_MIN_HIGH_PCT = 3.0    # 当日确实冲高过（相对昨收），否则只是平盘震荡
 GIVEBACK_MIN_DRAWDOWN = 5.0    # 自日内高点回落幅度(%)，比买入侧的 8% 提前一档提醒
 GIVEBACK_KEEP_RATIO = 0.5      # 涨幅保住不到高点的一半 → 视为"没守住"
@@ -158,6 +160,27 @@ def calc_giveback(traj: Dict, quote: Dict) -> Dict:
             'avg_dev': round(avg_dev, 2), 'now_pct': round(now_pct, 2)}
 
 
+def _limit_down_pct(symbol: str, name: str = "") -> float:
+    """跌停板幅（%），按板块与 ST 状态算。
+
+    2026-12-27（P0-⑥）前这里写死 -9.5%，两个后果：
+      · 创业板/科创板（板幅 -20%）只要跌到 9.5% 就算"跌停"，u3（持仓跌停→立即离场）在**没跌停**的票上误触发，而 u3 走的是实盘接管路径（exit_rules_live_enabled 已开）；
+      · 主板 ST（板幅 -5%）跌 6% 也会被当成跌停。
+    改成按板块算之后阈值只往下走（少误触发、不新增触发），主板非 ST 仍是 -9.5%。
+    """
+    sym = (symbol or "").lower()
+    code = sym[-6:] if len(sym) >= 6 else sym
+    nm = (name or "").upper().replace(" ", "")
+    is_st = ("ST" in nm) or ("退" in nm)
+    if code.startswith(("300", "301", "688", "689")):
+        return -19.5          # 创业板/科创板：±20%（ST 同样是 20%）
+    if code.startswith(("4", "8")):
+        return -30.0          # 北交所：±30%
+    if is_st:
+        return -4.5           # 主板 ST/*ST：±5%
+    return -9.5               # 主板：±10%（留 0.5 容差）
+
+
 def diagnose_position(pos: Dict, quote: Optional[Dict], market_change: float,
                       loser_symbols: set) -> Dict:
     """单票诊断：输出动作、止损/止盈价、原因"""
@@ -168,13 +191,26 @@ def diagnose_position(pos: Dict, quote: Optional[Dict], market_change: float,
     # T+1：今天买入的票今天卖不掉。买入日期缺失的老记录按"可卖"处理，
     # 免得因为一条空字段把该发的止损提醒吞掉。
     buy_date = str(pos.get('buy_date') or '')[:10]
-    sellable = (not buy_date) or buy_date < datetime.now().strftime('%Y-%m-%d')
+    # 2026-12-25：pos 里带了 sellable_qty 就按**批次**判（当日买入的那部分当天不可卖）；
+    # 没带（实盘持仓那条路）保持旧口径：整仓一个买入日。
+    # 用 pos 附加字段而不是加位置参数：仓里已有同款范式（pos['stop_price']），
+    # 且自测会把 diagnose_position 替换成固定签名的替身，加参数会打断那些替身。
+    sellable_qty = pos.get('sellable_qty')
+    if sellable_qty is None:
+        sellable = (not buy_date) or buy_date < datetime.now().strftime('%Y-%m-%d')
+        locked_reason = '' if sellable else f'今日（{buy_date}）买入，T+1 明日才可卖'
+    else:
+        sellable = int(sellable_qty) > 0
+        locked_qty = int(shares) - int(sellable_qty)
+        locked_reason = ('' if sellable else
+                         f'当日买入 {locked_qty} 股当天不可卖（T+1），明日才可卖')
     out = {'symbol': sym, 'name': name, 'cost': cost, 'shares': shares,
            'price': 0, 'pnl_pct': None, 'pnl_amt': None, 'market_value': 0,
            'action': 'watch', 'action_label': '持有观察', 'stop_price': None,
            'stop_pct': None, 'target_price': None, 'trailing': {'enabled': False},
            'detail': '', 'flags': [], 'buy_date': buy_date, 'sellable': sellable,
-           'locked_reason': '' if sellable else f'今日（{buy_date}）买入，T+1 明日才可卖'}
+           'sellable_qty': sellable_qty,
+           'locked_reason': locked_reason}
     if cost <= 0 or shares <= 0:
         out['detail'] = '持仓信息不完整（成本价/股数缺失）'
         return out
@@ -298,8 +334,10 @@ def diagnose_position(pos: Dict, quote: Optional[Dict], market_change: float,
                          yest_limit_up=_ctx.get('yest_limit_up', False),
                          vol_today=_ctx.get('vol_today'),
                          vol_yest=_ctx.get('vol_yest'),
-                         limit_down=(_qchg is not None and _qchg <= -9.5),
-                         sector_down=_ctx.get('sector_down'))
+                         limit_down=(_qchg is not None and _qchg <= _limit_down_pct(sym, name)),
+                         sector_down=_ctx.get('sector_down'),
+                         # P0-⑤：u2（尾盘偷袭）的生产调用方（原来这里不传，u2 永远不可用）
+                         late_spike=_ctx.get('late_spike', False))
         out['exit_plan'] = plan
         if plan.get('enabled') and plan.get('live') and plan.get('action') == 'exit' \
                 and out.get('action') != 'stop_loss':

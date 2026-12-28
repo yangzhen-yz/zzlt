@@ -4,3 +4,13 @@ schedule>=1.2.0
 pydantic>=2.0.0
 requests>=2.31.0
 baostock>=0.9.4
+
+# ---- 下面两个是运行时**真的要用**的，别删（2026-12-25 补声明）----
+# pandas：盘前全市场海选候选池（services/pick/candidate_pool.py）与它的影子层
+#   （candidate_pool_shadow.py）。缺它**不会崩**，但候选池会静默退回热搜池 ——
+#   推荐入口从"全市场海选"缩回"人气榜"，口径变了却不报错（见 candidate_pool.last_run_info()）。
+# httpx：腾讯/新浪行情的人气榜（services/data/stock.py）与用量统计
+#   （services/data/api_usage.py）。缺它整条人气榜链路直接消失。
+# 离线分析脚本另需 numpy / psutil -> server/requirements-scripts.txt（运行时不需要）
+pandas>=2.0.0
+httpx>=0.24.0

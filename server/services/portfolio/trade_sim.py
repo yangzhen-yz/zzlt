@@ -21,6 +21,7 @@ from typing import Dict, List, Optional, Union
 from db.database import get_db_conn, load_daily_recommendations
 from services.data.stock import fetch_with_retry, parse_tencent_batch_data
 from services.portfolio.position import diagnose_position
+from services.portfolio import sim_lots
 from services.support.quiet import swallow as _quiet_swallow
 
 # ========== 护栏常量（稳妥默认，可调） ==========
@@ -114,7 +115,7 @@ def backfill_order_pnl(conn, user_id: int) -> int:
         "SELECT id, symbol, side, filled_price, filled_qty, proposed_qty, realized_pnl "
         "FROM sim_orders WHERE user_id=? AND status='filled' "
         "ORDER BY COALESCE(filled_at, created_at), id", (user_id,)).fetchall()
-    pos: Dict[str, List[float]] = {}
+    lots: Dict[str, List[dict]] = {}
     updates = []
     for oid, sym, side, fprice, fqty, pqty, existing_pnl in rows:
         try:
@@ -124,18 +125,16 @@ def backfill_order_pnl(conn, user_id: int) -> int:
             continue
         if qty <= 0 or px <= 0:
             continue
-        st = pos.setdefault(sym, [0, 0.0])
         if side == 'buy':
-            ns = st[0] + qty
-            st[1] = (st[0] * st[1] + qty * px) / ns if ns > 0 else 0.0
-            st[0] = ns
+            lots.setdefault(sym, []).append({'qty': qty, 'cost': px})
         elif side == 'sell':
-            cost = st[1] if st[0] > 0 else None
-            if cost is not None and cost > 0 and existing_pnl is None:
-                updates.append((round(cost, 4), round((px - cost) * qty, 2), oid))
-            st[0] -= qty
-            if st[0] <= 0:
-                st[0], st[1] = 0, 0.0
+            consumed, left = sim_lots.consume_fifo(lots.get(sym, []), qty)
+            lots[sym] = left
+            if consumed:
+                got = sum(t for _, t in consumed)
+                cost = sum(l['cost'] * t for l, t in consumed) / got
+                if cost > 0 and existing_pnl is None:
+                    updates.append((round(cost, 4), round((px - cost) * qty, 2), oid))
     for cost, pnl, oid in updates:
         conn.execute('UPDATE sim_orders SET cost_price=?, realized_pnl=? '
                      'WHERE id=? AND realized_pnl IS NULL', (cost, pnl, oid))
@@ -371,8 +370,19 @@ def _check_buy(user_id: int, symbol: str, price: float, qty: int,
     return None
 
 
+def _sellable_map(user_id: int, today: str,
+                   positions: Optional[List[Dict]] = None) -> Dict[str, int]:
+    """当日可卖量（按批次）。conn 在这里开关一次，别在循环里反复开。"""
+    conn = get_db_conn()
+    try:
+        return sim_lots.sellable_map(conn, user_id, today, positions)
+    finally:
+        conn.close()
+
+
 def _check_sell(user_id: int, symbol: str, qty: int, price: float,
-                positions: List[Dict], today: str) -> Optional[str]:
+                positions: List[Dict], today: str,
+                sellable: Optional[Dict[str, int]] = None) -> Optional[str]:
     if price <= 0 or qty <= 0:
         return '价格或数量非法'
     pos = next((p for p in positions if p['symbol'].lower() == symbol.lower()), None)
@@ -382,6 +392,15 @@ def _check_sell(user_id: int, symbol: str, qty: int, price: float,
         return f'持仓不足（持有{pos["shares"]} < 卖出{qty}）'
     if pos.get('buy_date') == today:
         return 'T+1：当日买入不可当日卖出'
+    # 2026-12-25：加仓后整仓 buy_date 停在首批买入日，老判据会把"当日新买"的那批也放行
+    #（12-25 实拍：太极股份当日 09:51 加仓 4000 股 @19.79，10:09 连同隔夜 4100 股一起
+    #  被卖成 8100 股 @19.21，违反 T+1）。改按**批次**判当日可卖量。
+    if sellable is None:
+        sellable = _sellable_map(user_id, today, positions)
+    sq = int(sellable.get(symbol.lower(), int(pos['shares'] or 0)))
+    if qty > sq:
+        return (f'T+1：当日可卖 {sq} 股（持仓 {pos["shares"]} 股中含当日买入 '
+                f'{int(pos["shares"]) - sq} 股），卖出 {qty} 股超出')
     return None
 
 
@@ -504,11 +523,17 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
                 market_change = float(m.get('changePercent') or 0)
         except Exception:
             _quiet_swallow('services.portfolio.trade_sim', 'generate_proposals')
+        # 2026-12-25：当日可卖量按**批次**算一次给全轮用
+        #（加仓当天新买的那批当天不可卖；老口径整仓一个买入日会把它放行）
+        sellable_map = _sellable_map(user_id, today, positions)
         for p in positions:
             q = qmap.get(p['symbol'].lower())
             # 2026-11-03 修复：diagnose_position 是同步函数且冷缓存单只 ~1.8s，
             # 直接在 async 里调用会阻塞事件循环（与 get_sim_state 的 _position_advice 不一致）。
             # 丢线程池跑，避免持仓较多+勾选诊断时把整个服务请求一起卡死。
+            sq = int(sellable_map.get(p['symbol'].lower(), int(p['shares'] or 0)))
+            # 当日可卖量随持仓带进诊断（2026-12-25：T+1 按批次判）
+            p['sellable_qty'] = sq
             d = await asyncio.to_thread(diagnose_position, p, q, market_change, losers)
             action = d.get('action')
             sell_price = round(d.get('price') or 0, 2)
@@ -520,21 +545,40 @@ async def generate_proposals(user_id: int, sources: List[str], symbols: Optional
                 _note(f"持仓诊断：{p['name']}（{p['symbol']}）今日（{p.get('buy_date') or '当日'}）"
                       f"买入，T+1 明日才可卖，本次不生成卖出建议")
                 continue
+            # 2026-12-25：可卖量按批次（当日买入的部分今天不可动）。
+            # 可卖量为 0 → 当日买入的部分一股东都不能动，直接跳过（不生成卖单，
+            # 更不能落 rejected 行——那正是 12-22 修掉的「已拒绝·T+1」噪音）。
+            if action in ('stop_loss', 'take_profit', 'reduce') and sq <= 0:
+                skipped += 1
+                _note(f"持仓诊断：{p['name']}（{p['symbol']}）当日买入的部分今天不可卖"
+                      f"（T+1），本次不生成卖出建议")
+                continue
             # 换票模式下诊断卖出按【清仓】下量：减半卖出票还在，若同时买入新票就会
             # 突破"最多 3 只"用户规则。清仓才是真腾位，兑现"卖一只换一只"。
             # 关掉 replace 时逐字节回到原来的减半口径。
             if action in ('stop_loss', 'take_profit') or (flags['replace'] and action == 'reduce'):
-                sell_qty = p['shares']
+                # 2026-12-25：卖出量取**可卖的那部分**（T+1：当日买入的当天不可动）
+                sell_qty = min(int(p['shares'] or 0), sq)
                 label = d.get('action_label') or ('减仓回避' if action == 'reduce' else '诊断卖出')
                 detail = d.get('detail', '')
-                suffix = '；换票模式按清仓执行以腾出名额' if flags['replace'] and action == 'reduce' else ''
+                _sfx = []
+                if sell_qty < int(p['shares'] or 0):
+                    _sfx.append(f'T+1：持仓 {p["shares"]} 股中当日买入 '
+                                f'{int(p["shares"]) - sell_qty} 股当天不可卖，'
+                                f'本次只卖可卖的 {sell_qty} 股')
+                if flags['replace'] and action == 'reduce':
+                    _sfx.append('换票模式按清仓执行以腾出名额')
+                suffix = ('；' + '；'.join(_sfx)) if _sfx else ''
                 made = _add('sell', p['symbol'], p['name'], sell_price, sell_qty,
                             'diagnosis', f"诊断动作：{label}（{detail}）{suffix}")
-                # 只有真生成了 pending 卖单才算腾位；被拒/去重跳过的不能虚占名额
-                if made and p['symbol'].lower() not in exiting_symbols:
+                # 只有真生成了 pending 卖单**且清仓了**才算腾位；被拒/去重跳过的、
+                # 或只卖了一部分（受 T+1 限制、持仓还在）的都不能虚占名额
+                if made and sell_qty >= int(p['shares'] or 0) \
+                        and p['symbol'].lower() not in exiting_symbols:
                     exiting_symbols.add(p['symbol'].lower())
             elif action == 'reduce':
-                half = int(p['shares'] / 2 / LOT) * LOT
+                half = int(min(int(p['shares'] or 0) / 2 / LOT) * LOT, sell_qty)
+                half = int(half / LOT) * LOT
                 if half > 0:
                     _add('sell', p['symbol'], p['name'], sell_price, half,
                          'diagnosis', f"诊断动作：减仓（{d.get('detail','')}）")
@@ -737,15 +781,17 @@ async def manual_sell(user_id: int, symbol: str, qty: Optional[int] = None) -> D
     price = float(q.get('priceRaw') or q.get('price') or 0) if q else 0
     if price <= 0:
         return {'success': False, 'message': '行情缺失，无法按现价卖出'}
+    # 2026-12-25：qty 省略 = 卖出全部**可卖**（T+1：当日买入的部分今天不可动）
+    _sq = _sellable_map(user_id, _today(), positions).get(sym, int(pos['shares'] or 0))
     if qty is None:
-        qty = int(pos['shares'])
+        qty = int(_sq)
     try:
         qty = int(qty)
     except (TypeError, ValueError):
         return {'success': False, 'message': '卖出数量非法'}
     if qty <= 0:
-        return {'success': False, 'message': '卖出数量非法'}
-    err = _check_sell(user_id, pos['symbol'], qty, price, positions, _today())
+        return {'success': False, 'message': 'T+1：当日买入不可当日卖出（可卖 0 股）'}
+    err = _check_sell(user_id, pos['symbol'], qty, price, positions, _today(), {sym: int(_sq)})
     if err:
         return {'success': False, 'message': err}
     conn = get_db_conn(wait_for_lock=True)
@@ -760,14 +806,16 @@ async def manual_sell(user_id: int, symbol: str, qty: Optional[int] = None) -> D
         sell_order = {'id': order_id, 'symbol': pos['symbol'],
                       'name': pos['name'], 'proposed_qty': qty,
                       'source': 'manual', 'reason': '手动卖出（按现价）'}
-        _fill_sell(user_id, sell_order, price)
+        _res = _fill_sell(user_id, sell_order, price)
     except Exception:
         # 成交写入失败：删掉刚落的 pending 单，避免审计里留下一条"虚假待执行"
         conn = get_db_conn(wait_for_lock=True)
         conn.execute('DELETE FROM sim_orders WHERE id=? AND user_id=?', (order_id, user_id))
         conn.commit(); conn.close()
         raise
-    await _notify_sell_filled(user_id, sell_order, price, pos.get('cost_price'))
+    # 2026-12-25：推送里的成本用**实际卖掉的批次**结转成本（先进先出）
+    _cost = (_res or {}).get('cost') or pos.get('cost_price')
+    await _notify_sell_filled(user_id, sell_order, price, _cost)
     return {'success': True, 'symbol': pos['symbol'], 'name': pos['name'],
             'price': round(price, 2), 'qty': qty, 'amount': round(price * qty, 2)}
 
@@ -854,7 +902,10 @@ async def execute_sim(user_id: int) -> Dict:
                 rejected.append({'symbol': sym, 'reason': err}); continue
             _pos_before = next((p for p in positions if p['symbol'].lower() == sym), None)
             _cost_before = _pos_before.get('cost_price') if _pos_before else None
-            _fill_sell(user_id, o, live)
+            _res = _fill_sell(user_id, o, live)
+            # 2026-12-25：成本按实际卖掉的批次结转（先进先出），推送文案用结转成本
+            if _res and _res.get('cost'):
+                _cost_before = _res['cost']
             cash_v += live * o['proposed_qty']
             # 卖单成交后更新内存快照：减仓减股数，清仓则移除，让同批买单看到腾出的名额。
             if flags['sell_first']:
@@ -863,6 +914,9 @@ async def execute_sim(user_id: int) -> Dict:
                     pos['shares'] -= o['proposed_qty']
                     if pos['shares'] <= 0:
                         positions = [p for p in positions if p['symbol'].lower() != sym]
+                    elif _res and _res.get('remaining_cost') is not None:
+                        # 2026-12-25：剩余持仓成本按剩余批次重算
+                        pos['cost_price'] = round(_res['remaining_cost'], 2)
             filled.append({'symbol': sym, 'name': o['name'], 'side': 'sell',
                            'price': live, 'qty': o['proposed_qty']})
             # 2026-12-22：卖出成交即推企微（标题「模拟账户卖出」，与选股/持仓快反区分）
@@ -903,43 +957,82 @@ def _fill_buy(user_id: int, o: Dict, price: float, qty: Optional[int] = None):
     conn.commit(); conn.close()
 
 
-def _fill_sell(user_id: int, o: Dict, price: float):
+def _fill_sell(user_id: int, o: Dict, price: float) -> Dict:
+    """卖出成交记账。返回结转结果（成本/已实现盈亏/剩余持仓），供推送文案与内存快照用。
+
+    2026-12-25：成本改为**先进先出按批次结转**（每笔卖出用实际被卖掉批次的成本算盈亏，
+    剩余持仓成本按剩余批次重算）。旧口径用整仓加权成本、且部分卖出后不重算剩余成本价，
+    分批卖出时会把盈亏算错（12-25 太极股份就是两笔买入两笔卖出）。
+    """
     conn = get_db_conn(wait_for_lock=True)
     cur = conn.cursor()
     qty = o['proposed_qty']
     row = cur.execute('SELECT shares, cost_price, buy_date FROM sim_positions WHERE user_id=? AND symbol=?',
                       (user_id, o['symbol'])).fetchone()
+    # 这张卖单此刻还没落成流水，所以从流水还原出的批次 = 卖出前的持仓批次
+    lots = sim_lots.load_lots(conn, user_id).get(o['symbol'].lower(), [])
+    derived_before = sum(int(l['qty'] or 0) for l in lots)
+    consistent = bool(row) and derived_before == int(row['shares'] or 0)
     cost = None
+    realized = None
+    remaining_state = None
+    if consistent:
+        consumed, remaining = sim_lots.consume_fifo(lots, qty)
+        if consumed:
+            got = sum(t for _, t in consumed)
+            cost = round(sum(l['cost'] * t for l, t in consumed) / got, 4)
+            realized = round(sum((price - l['cost']) * t for l, t in consumed), 2)
+        remaining_state = sim_lots.position_from_lots(remaining)
+    else:
+        # 流水与持仓表对不上（老数据/人工改库）：退回旧口径并告警，不静默改行为
+        print(f'[模拟盘批次] {o["symbol"]} 卖出时流水还原 {derived_before} 股 != '
+              f'持仓表 {row["shares"] if row else 0} 股，本笔成本按整仓加权成本结转')
+        if row:
+            try:
+                cost = float(row['cost_price']) if row['cost_price'] is not None else None
+            except (TypeError, ValueError):
+                cost = None
     if row:
-        try:
-            cost = float(row['cost_price']) if row['cost_price'] is not None else None
-        except (TypeError, ValueError):
-            cost = None
-        new_s = row['shares'] - qty
-        if new_s <= 0:
+        if consistent and remaining_state:
+            cur.execute('UPDATE sim_positions SET shares=?, cost_price=?, buy_date=?, '
+                        'updated_at=datetime(\'now\',\'+8 hours\') WHERE user_id=? AND symbol=?',
+                        (remaining_state['shares'], round(remaining_state['cost'], 2),
+                         remaining_state['buy_date'], user_id, o['symbol']))
+        elif consistent:
             cur.execute('DELETE FROM sim_positions WHERE user_id=? AND symbol=?', (user_id, o['symbol']))
         else:
-            cur.execute('UPDATE sim_positions SET shares=?, updated_at=datetime(\'now\',\'+8 hours\') WHERE user_id=? AND symbol=?',
-                        (new_s, user_id, o['symbol']))
+            new_s = row['shares'] - qty
+            if new_s <= 0:
+                cur.execute('DELETE FROM sim_positions WHERE user_id=? AND symbol=?', (user_id, o['symbol']))
+            else:
+                cur.execute('UPDATE sim_positions SET shares=?, updated_at=datetime(\'now\',\'+8 hours\') '
+                            'WHERE user_id=? AND symbol=?', (new_s, user_id, o['symbol']))
     cur.execute('UPDATE sim_accounts SET cash=cash+?, updated_at=datetime(\'now\',\'+8 hours\') WHERE user_id=?',
                 (price * qty, user_id))
     # 2026-12-22：落成本价与已实现盈亏（模拟盘不计费），供审计日志「盈亏金额」列与卖出推送核对
-    realized = round((price - cost) * qty, 2) if (cost is not None and cost > 0) else None
+    if realized is None and cost is not None and cost > 0:
+        realized = round((price - cost) * qty, 2)
     cur.execute('UPDATE sim_orders SET status=?, filled_price=?, filled_qty=?, cost_price=?, realized_pnl=?, '
                 'filled_at=datetime(\'now\',\'+8 hours\') WHERE id=?',
                 ('filled', price, qty, cost, realized, o['id']))
     conn.commit(); conn.close()
+    return {'cost': cost, 'realized': realized,
+            'remaining_shares': (remaining_state or {}).get('shares'),
+            'remaining_cost': (remaining_state or {}).get('cost'),
+            'remaining_buy_date': (remaining_state or {}).get('buy_date')}
 
 
 # ---------- 查询 ----------
 def _position_advice(pos: Dict, quote: Optional[Dict], market_change: float,
-                     losers: set) -> Dict:
+                     losers: set, sellable_qty: Optional[int] = None) -> Dict:
     """单只模拟持仓的诊断结论（同步函数，由 get_sim_state 放进线程跑）。
 
     diagnose_position 会读本地日K算趋势，冷缓存时单只 ~1.8s；直接在事件循环里跑
     会把整个服务的请求一起卡住，所以必须 to_thread。
     """
     try:
+        if sellable_qty is not None:
+            pos['sellable_qty'] = int(sellable_qty)
         d = diagnose_position(pos, quote, market_change, losers)
     except Exception as error:
         d = {'action': 'watch', 'action_label': '持有观察',
@@ -990,10 +1083,13 @@ async def get_sim_state(user_id: int) -> Dict:
             losers = get_recent_loser_symbols()
         except Exception:
             _quiet_swallow('services.portfolio.trade_sim', 'get_sim_state')
+    # 2026-12-25：当日可卖量按批次算一次（前端按它限量，避免点出 T+1 违规单）
+    sellable_map = _sellable_map(user_id, _today(), positions)
     # 诊断放线程：冷缓存单只 ~1.8s，不能卡住事件循环
     if positions:
         advice_list = await asyncio.to_thread(
-            lambda: [_position_advice(p, qmap.get(p['symbol'].lower()), market_change, losers)
+            lambda: [_position_advice(p, qmap.get(p['symbol'].lower()), market_change, losers,
+                                      sellable_map.get(p['symbol'].lower()))
                      for p in positions])
     else:
         advice_list = []
@@ -1007,6 +1103,9 @@ async def get_sim_state(user_id: int) -> Dict:
         cost_total += cost_p
         pos_view.append({
             'symbol': p['symbol'], 'name': p['name'], 'shares': p['shares'],
+            # 2026-12-25：当日可卖股数（按批次）。前端「半仓/清仓」按它限量，
+            # 否则会点出 T+1 违规单（当日买入的部分当天不能卖）。
+            'sellableQty': int(sellable_map.get(p['symbol'].lower(), int(p['shares'] or 0))),
             'costPrice': p['cost_price'], 'price': round(price, 2),
             'marketValue': round(mv_p, 2), 'pnl': round(mv_p - cost_p, 2),
             'pnlPct': round((mv_p - cost_p) / cost_p * 100, 2) if cost_p else 0,

@@ -2,12 +2,38 @@
 
 from fastapi import APIRouter
 from ..routes_state import *
+from services.ops import version_info
 
 router = APIRouter()
 
 @router.get("/api/health", tags=["健康检查"])
 async def health_check():
-    return {"status": "ok", "time": datetime.now().isoformat()}
+    """健康检查（**纯内存、不查库**）。
+
+    探活口径：看护每 30s 打一次，超时 5s 判定事件循环被占死
+    （见 app/cfg_schedule.py 里那条约束），所以这里只回常量与**进程启动时算好的**
+    版本快照，绝不在请求路径上做任何 IO。
+
+    version 段回答"线上跑的是哪一版"：commit / 分支 / dirty / 启动时刻 / PID /
+    python 版本 / 主库与日K库的路径·体积·PRAGMA user_version。
+    11-05 出过"线上跑的内存与磁盘不是同一套代码"，12-25 排 T+1 违规成交时
+    第一步就是人工比对"线上进程什么时候起的、比提交早还是晚" —— 现在查一次接口就有。
+    详见 services/ops/version_info.py。
+    """
+    return {"status": "ok", "time": datetime.now().isoformat(),
+            "version": version_info.get()}
+
+
+@router.get("/api/candidate-pool/status", tags=["健康检查"])
+async def candidate_pool_status():
+    """候选池入口的最近结局（只读，不触发海选）。
+
+    2026-12-25 加：候选池"静默退回热搜池"原来只留一行日志 —— 而推荐入口换口径
+    等于能力悄悄少一半（全市场海选 -> 人气榜）。这里把每次跑完的结局读出来：
+    正常 / 退化了 / 为什么退化 / 退化了多久 / 消费方实际拿到的池子有多旧。
+    """
+    from services.pick import candidate_pool
+    return {"success": True, "data": candidate_pool.last_run_info()}
 
 
 @router.get("/api/data-sources/health", tags=["健康检查"])
